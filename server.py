@@ -17,10 +17,13 @@ PNG 预览 → 一键打开到 AutoCAD」的完整流程。
   dxf_read            检查图纸（DXF 直读 / DWG 经 LibreDWG 转读）：实体统计、
                       类型分布、包围盒、图层列表
   dxf_query           查找实体（按类型/图层/handle/文字），返回 handle + 摘要
+                      （文字含插入点、折线含顶点坐标）
   dxf_delete          删除实体（handle/类型/图层；删标注时清理其 *D 图形块）
   dxf_modify          修改实体属性（图层/颜色/线型/文字）与变换（移动/旋转/缩放）
   dxf_restore         从自动滚动备份（.bak1~.bak5）恢复文件
                       所有修改类工具在落盘前自动滚动备份
+  dxf_area            【量】闭合区域识别+围合追踪+面积计算+区域内文字关联（DXF/DWG）
+  dxf_extract         【量】实体几何批量导出 CSV（utf-8 BOM，Excel 直接打开）
   dxf_render          渲染 PNG 预览（ezdxf + matplotlib，无需打开 CAD）
   dxf_export_pdf      导出矢量 PDF（matplotlib 矢量后端，可 A4 版面）
   dxf_convert_dwg     转换 DXF → DWG（LibreDWG dxf2dwg，纯本地）
@@ -31,6 +34,7 @@ PNG 预览 → 一键打开到 AutoCAD」的完整流程。
 
 from __future__ import annotations
 
+import contextlib
 import glob
 import math
 import os
@@ -133,6 +137,35 @@ def _err(msg: str) -> dict:
 def _resolve(path: str) -> Path:
     p = Path(path).expanduser().resolve()
     return p
+
+
+@contextlib.contextmanager
+def _open(path: str):
+    """打开 DXF 直读或 DWG（LibreDWG dwg2dxf 自动转临时 DXF 后读）。
+
+    yield (doc, meta)；meta 含 source_format 等读取来源信息（path 也在内）。
+    临时 DXF 在 doc 使用期间保活，退出上下文自动清理（只读，不碰原文件）。
+    """
+    p = _resolve(path)
+    if not p.exists():
+        raise FileNotFoundError(f"文件不存在: {p}")
+    if p.suffix.lower() == ".dwg":
+        with tempfile.TemporaryDirectory(prefix="dwg2dxf-") as td:
+            tmp_dxf, version = _dwg_to_dxf(p, Path(td))
+            try:
+                doc = ezdxf.readfile(str(tmp_dxf))
+            except Exception as e:  # noqa: BLE001
+                raise RuntimeError(
+                    "DWG→DXF 转出后 ezdxf 解析失败（LibreDWG 对该 DWG 版本的"
+                    f"转出不完整，如 0.14 的 r2004 往返 bug）: {e}") from e
+            meta = {"path": str(p), "source_format": "DWG",
+                    "dwg_version": version,
+                    "note": "LibreDWG dwg2dxf 转读；专有对象（MATERIAL 等）已跳过，"
+                            "终显以 AutoCAD 为准。"}
+            yield doc, meta
+    else:
+        doc = ezdxf.readfile(str(p))
+        yield doc, {"path": str(p), "source_format": "DXF"}
 
 
 def _color_attr(color) -> dict:
@@ -755,21 +788,41 @@ def _match_entities(msp, types=None, layer=None, handles=None) -> list:
     return out
 
 
+QUERY_POINTS_CAP = 500  # dxf_query 单个折线最多返回的顶点数（防响应爆炸）
+
+
 def _entity_summary(e) -> dict:
-    """实体一句话摘要（供 dxf_query 返回，帮 agent 判断改哪个）。"""
+    """实体摘要（供 dxf_query 返回）：文字含插入点、折线含顶点坐标
+    （顶点超过 QUERY_POINTS_CAP 截断并标 points_truncated）。"""
     t = e.dxftype()
     try:
         if t == "LINE":
-            return {"start": list(e.dxf.start), "end": list(e.dxf.end)}
+            return {"start": list(e.dxf.start)[:2], "end": list(e.dxf.end)[:2]}
         if t == "CIRCLE":
-            return {"center": list(e.dxf.center), "radius": e.dxf.radius}
+            return {"center": list(e.dxf.center)[:2], "radius": e.dxf.radius}
         if t == "ARC":
-            return {"center": list(e.dxf.center), "radius": e.dxf.radius,
+            return {"center": list(e.dxf.center)[:2], "radius": e.dxf.radius,
                     "start_angle": e.dxf.start_angle, "end_angle": e.dxf.end_angle}
+        if t == "ELLIPSE":
+            return {"center": list(e.dxf.center)[:2],
+                    "major_axis": list(e.dxf.major_axis)[:2],
+                    "ratio": e.dxf.ratio}
         if t in ("TEXT", "MTEXT"):
-            return {"text": str(e.dxf.text)[:50]}
+            return {"text": str(e.dxf.text)[:50],
+                    "insert": list(e.dxf.insert)[:2]}
         if t == "LWPOLYLINE":
-            return {"points": len(list(e.get_points())), "closed": e.closed}
+            pts = [[float(p[0]), float(p[1])] for p in e.get_points()]
+            out = {"points": pts[:QUERY_POINTS_CAP], "closed": bool(e.closed)}
+            if len(pts) > QUERY_POINTS_CAP:
+                out["points_truncated"] = len(pts)
+            return out
+        if t == "POLYLINE":
+            pts = [[float(v.dxf.location[0]), float(v.dxf.location[1])]
+                   for v in e.vertices]
+            out = {"points": pts[:QUERY_POINTS_CAP], "closed": bool(e.closed)}
+            if len(pts) > QUERY_POINTS_CAP:
+                out["points_truncated"] = len(pts)
+            return out
         if t == "DIMENSION":
             return {"dimtype": e.dxf.dimtype}
         if t == "HATCH":
@@ -865,11 +918,13 @@ def dxf_query(
     text_contains: str | None = None,
     limit: int = 100,
 ) -> dict:
-    """查找图纸中的实体，返回 handle + 类型 + 图层 + 简要信息。
+    """查找图纸中的实体，返回 handle + 类型 + 图层 + 摘要（DXF / DWG 均支持）。
+    摘要含完整几何：文字=内容+插入点，折线=顶点坐标（>500 顶点截断），
+    线=端点，圆/弧/椭圆=圆心+半径+角度。
     所有编辑工具（dxf_delete / dxf_modify）的前置步骤：先用它定位目标。
 
     Args:
-        path: DXF 文件。
+        path: DXF / DWG 文件（DWG 经 LibreDWG 自动转读）
         types: 类型过滤，如 ["LINE","CIRCLE","TEXT"]（大小写不敏感）
         layer: 图层名过滤
         handles: 精确 handle 列表（给出时忽略 types/layer）
@@ -877,23 +932,23 @@ def dxf_query(
         limit: 最多返回条数（默认 100）
     """
     try:
-        p = _resolve(path)
-        if not p.exists():
-            return _err(f"文件不存在: {p}")
-        doc = ezdxf.readfile(str(p))
-        msp = doc.modelspace()
-        ents = _match_entities(msp, types, layer, handles)
-        if text_contains is not None:
-            tc = str(text_contains)
-            ents = [e for e in ents
-                    if e.dxftype() in ("TEXT", "MTEXT") and tc in str(e.dxf.text)]
-        total = len(ents)
-        out = []
-        for e in ents[:max(0, int(limit))]:
-            out.append({"handle": e.dxf.handle, "type": e.dxftype(),
-                        "layer": e.dxf.layer, "summary": _entity_summary(e)})
-        return _ok(path=str(p), matched=total, returned=len(out),
-                   truncated=total > len(out), entities=out)
+        with _open(path) as (doc, meta):
+            msp = doc.modelspace()
+            ents = _match_entities(msp, types, layer, handles)
+            if text_contains is not None:
+                tc = str(text_contains)
+                ents = [e for e in ents
+                        if e.dxftype() in ("TEXT", "MTEXT")
+                        and tc in str(e.dxf.text)]
+            total = len(ents)
+            out = []
+            for e in ents[:max(0, int(limit))]:
+                out.append({"handle": e.dxf.handle, "type": e.dxftype(),
+                            "layer": e.dxf.layer, "summary": _entity_summary(e)})
+            result = _ok(path=meta["path"], matched=total, returned=len(out),
+                         truncated=total > len(out), entities=out)
+        result.update(meta)
+        return result
     except Exception as e:  # noqa: BLE001
         return _err(f"{type(e).__name__}: {e}")
 
@@ -1136,6 +1191,782 @@ def _dwg_version(p: Path) -> str | None:
     except OSError:
         return None
     return _DWG_MAGIC_VERSIONS.get(magic)
+
+
+# ---------------------------------------------------------------------------
+# 【量】几何计算：面积 / 围合追踪 / 点含于多边形
+# ---------------------------------------------------------------------------
+
+REGION_TYPES = ("LINE", "LWPOLYLINE", "POLYLINE", "CIRCLE", "HATCH")
+
+
+def _shoelace_area(pts) -> float:
+    """鞋带公式求多边形有向面积。pts: [(x,y),...]（不重复首点）。"""
+    a = 0.0
+    n = len(pts)
+    for i in range(n):
+        x1, y1 = pts[i]
+        x2, y2 = pts[(i + 1) % n]
+        a += x1 * y2 - x2 * y1
+    return a / 2.0
+
+
+def _point_in_poly(pt, poly) -> bool:
+    """射线法判点是否在多边形内。poly: [(x,y),...]（不重复首点）。"""
+    x, y = pt
+    n = len(poly)
+    inside = False
+    j = n - 1
+    for i in range(n):
+        xi, yi = poly[i]
+        xj, yj = poly[j]
+        if (yi > y) != (yj > y):
+            xint = xi + (y - yi) / (yj - yi) * (xj - xi)
+            if x < xint:
+                inside = not inside
+        j = i
+    return inside
+
+
+def _seg_intersect(p1, p2, p3, p4) -> bool:
+    """严格线段相交（共线接触不算）。"""
+    def cross(o, a, b):
+        return (a[0] - o[0]) * (b[1] - o[1]) - (a[1] - o[1]) * (b[0] - o[0])
+    d1 = cross(p3, p4, p1)
+    d2 = cross(p3, p4, p2)
+    d3 = cross(p1, p2, p3)
+    d4 = cross(p1, p2, p4)
+    return ((d1 > 0) != (d2 > 0)) and ((d3 > 0) != (d4 > 0))
+
+
+def _self_intersects(pts) -> bool:
+    """多边形自交检测（非相邻边两两相交；>200 顶点跳过）。"""
+    n = len(pts)
+    if n > 200:
+        return False
+    for i in range(n):
+        a, b = pts[i], pts[(i + 1) % n]
+        for j in range(i + 1, n):
+            if (i == 0 and j == n - 1) or j == i + 1:
+                continue  # 相邻边
+            c, d = pts[j], pts[(j + 1) % n]
+            if _seg_intersect(a, b, c, d):
+                return True
+    return False
+
+
+def _auto_snap_tol(segments) -> float:
+    """追踪用端点吸附容差：随图幅 0.5~5 个绘图单位自适应。"""
+    xs = [pt[0] for s in segments for pt in s[:2]]
+    ys = [pt[1] for s in segments for pt in s[:2]]
+    diag = math.hypot(max(xs) - min(xs), max(ys) - min(ys)) or 1.0
+    return min(5.0, max(0.5, diag * 1e-5))
+
+
+def _split_t_junctions(segments, tol) -> list:
+    """在 T 形节点与 X 形交叉处拆分线段：
+    - T 形：某线段端点落在另一线段内部 → 把后者在该点拆开（真实图纸墙线
+      端点常落在另一条墙的中间，不拆则围合追踪断链）
+    - X 形：两线段中段相交 → 都在交点处拆开
+    空间网格加速；返回新的 (a, b, src) 列表。"""
+    segs = [(a, b, s) for a, b, s in segments]
+    E = len(segs)
+    if E < 2 or tol <= 0:
+        return segs
+
+    def pt_on_seg(pt, a, b):
+        if not (min(a[0], b[0]) - tol <= pt[0] <= max(a[0], b[0]) + tol
+                and min(a[1], b[1]) - tol <= pt[1] <= max(a[1], b[1]) + tol):
+            return None
+        abx, aby = b[0] - a[0], b[1] - a[1]
+        L2 = abx * abx + aby * aby
+        if L2 < 1e-12:
+            return None
+        t = ((pt[0] - a[0]) * abx + (pt[1] - a[1]) * aby) / L2
+        m = tol / math.sqrt(L2)  # 相对边距（t 是 0~1 参数）
+        if t <= m or t >= 1.0 - m:
+            return None
+        px, py = a[0] + t * abx, a[1] + t * aby
+        if math.hypot(pt[0] - px, pt[1] - py) > tol:
+            return None
+        return (px, py)
+
+    xs = [pt[0] for s in segs for pt in s[:2]]
+    ys = [pt[1] for s in segs for pt in s[:2]]
+    diag = math.hypot(max(xs) - min(xs), max(ys) - min(ys)) or 1.0
+    cell = max(tol * 2, diag / 50.0)
+
+    def cells_of(x, y):
+        return ((int(math.floor(x / cell)), int(math.floor(y / cell))),)
+
+    def cells_of_seg(a, b):
+        x0, y0 = min(a[0], b[0]), min(a[1], b[1])
+        x1, y1 = max(a[0], b[0]), max(a[1], b[1])
+        out = set()
+        for ix in range(int(math.floor(x0 / cell)), int(math.floor(x1 / cell)) + 1):
+            for iy in range(int(math.floor(y0 / cell)),
+                            int(math.floor(y1 / cell)) + 1):
+                out.add((ix, iy))
+        return out
+
+    rounds = 0
+    while rounds < 20:
+        rounds += 1
+        grid: dict = {}
+        for j, (a, b, _s) in enumerate(segs):
+            for c in cells_of_seg(a, b):
+                grid.setdefault(c, []).append(j)
+        def seg_cross_pt(a, b, c, d):
+            """两线段严格内部交点（端点附近归 T 形检查处理）。"""
+            bax, bay = b[0] - a[0], b[1] - a[1]
+            dcx, dcy = d[0] - c[0], d[1] - c[1]
+            la = math.hypot(bax, bay)
+            lb = math.hypot(dcx, dcy)
+            if la < 1e-9 or lb < 1e-9:
+                return None
+            denom = bax * dcy - bay * dcx
+            if abs(denom) < 1e-12:
+                return None
+            t = ((c[0] - a[0]) * dcy - (c[1] - a[1]) * dcx) / denom
+            s = ((c[0] - a[0]) * bay - (c[1] - a[1]) * bax) / denom
+            m = tol / max(la, lb)
+            if t <= m or s <= m or t >= 1.0 - m or s >= 1.0 - m:
+                return None
+            return (a[0] + t * bax, a[1] + t * bay)
+
+        hits: dict = {}
+        for i in range(len(segs)):
+            a, b, _ = segs[i]
+            for pt in (a, b):
+                for c in cells_of(pt[0], pt[1]):
+                    for j in grid.get(c, ()):
+                        if j == i:
+                            continue
+                        ca, cb, _ = segs[j]
+                        p = pt_on_seg(pt, ca, cb)
+                        if p is not None:
+                            hits.setdefault(j, []).append(p)
+            # X 形：中段相交（每对只查一次）
+            seen_j: set = set()
+            for c in cells_of_seg(a, b):
+                for j in grid.get(c, ()):
+                    if j <= i or j in seen_j:
+                        continue
+                    seen_j.add(j)
+                    ca, cb, _ = segs[j]
+                    p = seg_cross_pt(a, b, ca, cb)
+                    if p is not None:
+                        hits.setdefault(i, []).append(p)
+                        hits.setdefault(j, []).append(p)
+        if not hits:
+            break
+        new_segs = []
+        for j, (a, b, src) in enumerate(segs):
+            if j not in hits:
+                new_segs.append((a, b, src))
+                continue
+            abx, aby = b[0] - a[0], b[1] - a[1]
+            L2 = abx * abx + aby * aby
+            if L2 < 1e-12:
+                new_segs.append((a, b, src))
+                continue
+            pts = sorted({tuple(p) for p in hits[j]},
+                         key=lambda p: (p[0] - a[0]) * abx
+                         + (p[1] - a[1]) * aby)
+            prev = a
+            for p in pts:
+                new_segs.append((prev, p, src))
+                prev = p
+            new_segs.append((prev, b, src))
+        segs = new_segs
+    return segs
+
+
+def _merge_coincident(segments, tol) -> list:
+    """合并几何重合的线段（同一面墙被相邻房间各画一遍）。
+
+    重合边会让面追踪在两条边之间来回振荡（它们对节点来说是"另一个
+    掉头"），必须先合并成一条。端点按 tol 的 1/100 取整分组，
+    能吸收 T/X 拆分产生的 1e-12 级投影误差。
+    """
+    g = max(tol / 100.0, 1e-9)
+
+    def key(p):
+        return (round(p[0] / g), round(p[1] / g))
+
+    groups: dict = {}
+    for a, b, src in segments:
+        p, q = (a, b) if (a[0] < b[0] or (a[0] == b[0] and a[1] <= b[1])) else (b, a)
+        k = (key(p), key(q))
+        groups.setdefault(k, []).append((a, b, src))
+    return [g0[0] for g0 in groups.values()]
+
+
+def _close_gaps(segments, tol, max_gap, angle_deg=10.0) -> tuple[list, int]:
+    """桥接门洞：在两墙线端点近共线且间距 ≤ max_gap 时补一条虚拟边。
+
+    房产图墙体为双线（内/外皮），门洞处两皮线都断开（门框短柱除外），
+    平面图在洞口处没有边 → 门两侧房间在拓扑上是同一个面，追踪会合并。
+    桥接条件（同时满足）：
+      - p、q 各自是墙线端点，0 < |pq| ≤ max_gap 且未被线段直接连接
+      - p 处有一条入边，其「越过 p 的延长方向」与 p→q 夹角 < angle_deg
+      - q 处有一条入边，其「越过 q 的延长方向」与 q→p 夹角 < angle_deg
+    返回 (新线段列表, 桥接数)。
+    """
+    def cell(pt):
+        return (int(math.floor(pt[0] / tol + 0.5)),
+                int(math.floor(pt[1] / tol + 0.5)))
+
+    cos_lim = math.cos(math.radians(angle_deg))
+    # 吸附节点 → 代表点（落入该节点的所有端点的均值）与 [另一端原始点, ...]
+    rep: dict = {}
+    node_edges: dict = {}
+    for a, b, _src in segments:
+        for p, q in ((a, b), (b, a)):
+            k = cell(p)
+            r = rep.get(k)
+            if r is None:
+                rep[k] = [p[0], p[1], 1]
+            else:
+                r[0] += p[0]
+                r[1] += p[1]
+                r[2] += 1
+            node_edges.setdefault(k, []).append(q)
+    nodes = [(k, (v[0] / v[2], v[1] / v[2])) for k, v in rep.items()]
+    # 空间网格（格边长 = max_gap）找近邻节点对
+    g = max(max_gap, 1.0)
+
+    def gcell(p):
+        return (math.floor(p[0] / g), math.floor(p[1] / g))
+
+    grid: dict = {}
+    for _k, p in nodes:
+        grid.setdefault(gcell(p), []).append((_k, p))
+
+    def aligns(node_key, node_pt, dx, dy):
+        """node 处是否存在一条入边，其越过 node 的延长方向与 (dx,dy) 近共线"""
+        for far in node_edges[node_key]:
+            fx, fy = far[0] - node_pt[0], far[1] - node_pt[1]
+            L = math.hypot(fx, fy)
+            if L < 1e-9:
+                continue
+            # 延长方向 = 越过 node
+            if (-fx / L) * dx + (-fy / L) * dy > cos_lim:
+                return True
+        return False
+
+    added: list = []
+    for i, (ka, pa) in enumerate(nodes):
+        ca = gcell(pa)
+        for dx in (-1, 0, 1):
+            for dy in (-1, 0, 1):
+                for kb, pb in grid.get((ca[0] + dx, ca[1] + dy), ()):
+                    if kb <= ka:
+                        continue  # 每对只查一次
+                    d = math.dist(pa, pb)
+                    if not (tol < d <= max_gap):
+                        continue
+                    ux, uy = (pb[0] - pa[0]) / d, (pb[1] - pa[1]) / d
+                    if aligns(ka, pa, ux, uy) and aligns(kb, pb, -ux, -uy):
+                        # 桥接：端点用代表点坐标，保证落在同一追踪节点
+                        added.append((pa, pb, "gap"))
+    return segments + added, len(added)
+
+
+def _trace_regions(segments, snap_tol) -> tuple[list, int, int]:
+    """从线段集合追踪闭合区域（墙线围合）——平面图面追踪。
+
+    算法：端点网格吸附建图 → 有向半边 + DCEL 面追踪（每个节点以反向边
+    为起点顺时针取第一条未用出边；平面图上每个面恰好被追踪一次，
+    外边界面为顺时针（带符号面积为负），内部面为逆时针；悬臂边在面内
+    往返一次后由重复节点拆分退化为 2 环被过滤）→ 8 字形按重复节点
+    递归拆分。T 形/X 形交叉应先用 _split_t_junctions 拆开，
+    重合边应先经 _merge_coincident 合并。
+    返回 (loops, used_edges, dead_edges)：
+      loops: 闭合点集列表 [(x,y),...]（不重复首点，边数=点数）
+      used_edges: 至少被一个区域覆盖的无向线段数
+      dead_edges: 只形成 2 环、不成区域的悬臂线段数
+    """
+    def cell(pt):
+        return (int(math.floor(pt[0] / snap_tol + 0.5)),
+                int(math.floor(pt[1] / snap_tol + 0.5)))
+
+    nodes: dict = {}
+
+    def node_of(pt):
+        k = cell(pt)
+        nd = nodes.get(k)
+        if nd is None:
+            nd = {"pts": [], "edges": []}
+            nodes[k] = nd
+        nd["pts"].append(pt)
+        return nd
+
+    edges = []
+    for a, b, _src in segments:
+        na, nb = node_of(a), node_of(b)
+        if na is nb:
+            continue
+        i = len(edges)
+        edges.append({"a": na, "b": nb, "ap": a, "bp": b})
+        na["edges"].append(i)
+        nb["edges"].append(i)
+    E = len(edges)
+    if E == 0:
+        return [], 0, 0
+
+    def split_figure8(pts):
+        """路径中重复经过某节点（悬臂往返/8 字形）→ 拆成闭合区域，递归处理。"""
+        pts = list(pts)
+        if len(pts) >= 2 and cell(pts[0]) == cell(pts[-1]):
+            pts = pts[:-1]  # 面闭合时追加的起点重复点
+        if len(pts) < 3:
+            return []
+
+        def _split_once(p):
+            seen: dict = {}
+            for i, q in enumerate(p):
+                k = cell(q)
+                if k in seen:
+                    a, b = seen[k], i
+                    parts = [p[a:b], p[b + 1:] + p[:a + 1]]
+                    return [x for x in parts if len(x) >= 3] or None
+                seen[k] = i
+            return None
+        parts = _split_once(list(pts))
+        if parts is None:
+            return [list(pts)] if len(pts) >= 3 else []
+        out = []
+        for p in parts:
+            out.extend(split_figure8(p))
+        return out
+
+    used_f = [False] * (2 * E)  # 2i = a→b, 2i+1 = b→a
+
+    def walk_next(f_in, cur):
+        """节点 cur 处、来向半边 f_in 的面追踪后继（DCEL 左手规则）：
+        以「反向边方向」为起点顺时针旋转，取遇到的第一条未用半边。
+        分数 = 从反向方向到候选方向的顺时针夹角 (0°, 360°)，取最小。
+        掉头（原路返回）只在该节点无其他候选时允许 —— 即桥/悬臂边，
+        其两侧属于同一个面，面边界必须原路折返。"""
+        e = edges[f_in >> 1]
+        if f_in % 2 == 0:
+            r = (e["ap"][0] - e["bp"][0], e["ap"][1] - e["bp"][1])  # 反向 b→a
+        else:
+            r = (e["bp"][0] - e["ap"][0], e["bp"][1] - e["ap"][1])  # 反向 a→b
+        cands = []
+        for j in cur["edges"]:
+            h = 2 * j if edges[j]["a"] is cur else 2 * j + 1
+            if used_f[h]:
+                continue
+            ej = edges[j]
+            if edges[j]["a"] is cur:
+                o = (ej["bp"][0] - ej["ap"][0], ej["bp"][1] - ej["ap"][1])
+            else:
+                o = (ej["ap"][0] - ej["bp"][0], ej["ap"][1] - ej["bp"][1])
+            cands.append((h, o, h == (f_in ^ 1)))
+        if not cands:
+            return None
+        best, best_score = None, None
+        for h, o, is_rev in cands:
+            if is_rev and len(cands) > 1:
+                continue  # 非悬臂节点不允许立即掉头
+            # 顺时针夹角 = -atan2(cross, dot) 归一到 [0, 2π)
+            score = math.atan2(-(r[0] * o[1] - r[1] * o[0]),
+                               r[0] * o[0] + r[1] * o[1])
+            if score < 0:
+                score += 2.0 * math.pi
+            if best_score is None or score < best_score:
+                best, best_score = h, score
+        return best
+
+    loops: list = []
+    loop_edge_sets: list = []
+    dead_edges = 0
+    for f0 in range(2 * E):
+        if used_f[f0]:
+            continue
+        e0 = edges[f0 >> 1]
+        a_nd = e0["a"] if f0 % 2 == 0 else e0["b"]
+        start_pt = e0["ap"] if f0 % 2 == 0 else e0["bp"]
+        end_pt = e0["bp"] if f0 % 2 == 0 else e0["ap"]
+        path_pts = [start_pt, end_pt]  # 第一条边的出发+到达
+        used_f[f0] = True
+        walked_edges = {f0 >> 1}
+        cur = e0["b"] if f0 % 2 == 0 else e0["a"]
+        f = f0
+        steps = 0
+        while steps < 2 * E + 10:
+            steps += 1
+            if cur is a_nd:
+                break
+            f = walk_next(f, cur)
+            if f is None:
+                break  # 悬臂端点：只形成 2 环
+            used_f[f] = True
+            walked_edges.add(f >> 1)
+            e = edges[f >> 1]
+            # 面闭合时，后继只剩 f0（已用）→ walk_next 返回 None 自然收尾；
+            # 中途经过起点节点（那里挂悬臂）时继续走，不截断
+            path_pts.append(e["bp"] if f % 2 == 0 else e["ap"])
+            cur = e["b"] if f % 2 == 0 else e["a"]
+        parts = split_figure8(path_pts)
+        if not parts:
+            dead_edges += 1  # 只形成 2 环（孤立悬臂边）
+            continue
+        for lp in parts:
+            loops.append(lp)
+            loop_edge_sets.append(walked_edges)
+
+    covered: set = set()
+    for s in loop_edge_sets:
+        covered |= s
+    return loops, len(covered), dead_edges
+
+
+@mcp.tool()
+def dxf_area(
+    path: str,
+    layer: str | None = None,
+    exclude_layers: list[str] | None = None,
+    types: list[str] | None = None,
+    text_layers: list[str] | None = None,
+    with_texts: bool = True,
+    snap_tol: float | None = None,
+    close_gap: float | None = None,
+    min_area: float = 0.0,
+    max_regions: int = 100,
+) -> dict:
+    """【量】识别闭合区域、算面积，并把落在区域内的文字关联到区域（DXF/DWG）。
+
+    区域来源（可用 layer/exclude_layers/types 过滤）：
+      1. 闭合 LWPOLYLINE / POLYLINE → 鞋带公式直接算面积
+      2. CIRCLE → πr²
+      3. HATCH → 每条闭合折线边界路径
+      4. LINE / 开放折线 → 端点吸附 + DCEL 面追踪闭合区域（墙线围合的
+         房间），8 字形自动拆成两个区域；外边界面（顺时针）标 is_outer
+    with_texts=true 时把所有 TEXT/MTEXT（可用 text_layers 过滤）按插入点
+    关联到含它的最小区域（嵌套区域取最内层），并列出没落进任何区域的文字
+    unmatched_texts——用于「面积数值 ↔ 房间号」对照核查。
+
+    房产平面图用法（墙体双线、门洞留空、图上有轴线/楼梯踏步等干扰线）：
+      layer 或 exclude_layers 只留墙体线 + close_gap=2500（桥接门洞，
+      否则门两侧房间会合并成一个面）。
+
+    Args:
+        path: DXF / DWG 文件（DWG 经 LibreDWG 自动转读）。
+        layer: 区域来源实体的图层过滤（只取该层）。
+        exclude_layers: 区域来源实体的图层黑名单（与 layer 二选一或并用）。
+        types: 类型过滤，默认 LINE/LWPOLYLINE/POLYLINE/CIRCLE/HATCH 全要。
+        text_layers: 参与关联的文字的图层过滤；默认所有文字。
+        with_texts: 是否做文字关联（默认 true）。
+        snap_tol: 追踪吸附容差（绘图单位）；默认自动（0.5~5，随图幅缩放）。
+        close_gap: 门洞桥接最大间距（绘图单位）：两端墙线端点近共线且
+            间距 ≤ 该值时补一条虚拟边闭合洞口（默认 None 不桥接）。
+        min_area: 丢弃面积小于该值的区域（默认 0）。
+        max_regions: 最多返回区域数（默认 100，按面积降序）。
+    返回 regions[{id, source, vertices, area, perimeter, centroid, bbox,
+    self_intersecting, texts}] + unmatched_texts + 统计。
+    面积单位 = 绘图单位²（mm 绘图 → mm²，÷1e6 得 m²）。
+    已知限制：theta 形（两节点间三条边）只追踪到部分区域；自交区域报带符号
+    净面积并标 self_intersecting=true。
+    """
+    try:
+        with _open(path) as (doc, meta):
+            msp = doc.modelspace()
+            type_filter = ({str(t).upper() for t in types} if types
+                           else set(REGION_TYPES))
+
+            regions: list = []
+            segments: list = []
+
+            def add_region(pts, src):
+                if len(pts) < 3:
+                    return
+                signed = _shoelace_area(pts)
+                a = abs(signed)
+                if a < float(min_area or 0):
+                    return
+                per = sum(math.dist(pts[i], pts[(i + 1) % len(pts)])
+                          for i in range(len(pts)))
+                regions.append({
+                    "source": src,
+                    "__signed": signed,
+                    "vertices": [[round(float(x), 4), round(float(y), 4)]
+                                 for x, y in pts],
+                    "area": round(a, 4),
+                    "perimeter": round(per, 4),
+                    "centroid": [
+                        round(sum(p[0] for p in pts) / len(pts), 2),
+                        round(sum(p[1] for p in pts) / len(pts), 2)],
+                    "bbox": [round(min(p[0] for p in pts), 4),
+                             round(min(p[1] for p in pts), 4),
+                             round(max(p[0] for p in pts), 4),
+                             round(max(p[1] for p in pts), 4)],
+                    "self_intersecting": _self_intersects(pts),
+                    "_pts": [(float(x), float(y)) for x, y in pts],
+                })
+
+            excl = {str(x) for x in exclude_layers} if exclude_layers else None
+            for e in msp:
+                t = e.dxftype()
+                if t not in type_filter:
+                    continue
+                if layer is not None and e.dxf.layer != layer:
+                    continue
+                if excl is not None and e.dxf.layer in excl:
+                    continue
+                src = f"{t.lower()}:{e.dxf.handle}"
+                try:
+                    if t in ("LWPOLYLINE", "POLYLINE"):
+                        if t == "LWPOLYLINE":
+                            raw = [p[:2] for p in e.get_points()]
+                        else:
+                            raw = [v.dxf.location[:2] for v in e.vertices]
+                        pts = [(float(x), float(y)) for x, y in raw]
+                        if bool(e.closed) and len(pts) >= 3:
+                            add_region(pts, src)
+                        elif len(pts) >= 2:
+                            for i in range(len(pts) - 1):
+                                segments.append((pts[i], pts[i + 1], src))
+                    elif t == "LINE":
+                        a = (float(e.dxf.start[0]), float(e.dxf.start[1]))
+                        b = (float(e.dxf.end[0]), float(e.dxf.end[1]))
+                        segments.append((a, b, src))
+                    elif t == "CIRCLE":
+                        r = float(e.dxf.radius)
+                        if math.pi * r * r < float(min_area or 0):
+                            continue
+                        cx, cy = float(e.dxf.center[0]), float(e.dxf.center[1])
+                        regions.append({
+                            "source": src,
+                            "vertices": None,
+                            "area": round(math.pi * r * r, 4),
+                            "perimeter": round(2 * math.pi * r, 4),
+                            "centroid": [round(cx, 2), round(cy, 2)],
+                            "bbox": [round(cx - r, 4), round(cy - r, 4),
+                                     round(cx + r, 4), round(cy + r, 4)],
+                            "self_intersecting": False,
+                            "_circle": (cx, cy, r),
+                        })
+                    elif t == "HATCH":
+                        for pth in e.paths:
+                            try:
+                                if pth.type != 1 or not pth.is_closed:
+                                    continue
+                                hpts = [(float(v[0]), float(v[1]))
+                                        for v in pth.vertices]
+                                add_region(hpts, f"hatch_path:{e.dxf.handle}")
+                            except Exception:  # noqa: BLE001
+                                continue
+                except Exception:  # noqa: BLE001
+                    continue
+
+            seg_count = len(segments)
+            used_edges = dead_edges = 0
+            t_split = 0
+            merged = 0
+            gaps_closed = 0
+            if segments:
+                tol = (float(snap_tol) if snap_tol is not None
+                       else _auto_snap_tol(segments))
+                if len(segments) <= 30000:
+                    segments = _split_t_junctions(segments, tol)
+                    t_split = len(segments) - seg_count
+                    segments = _merge_coincident(segments, tol)
+                    merged = seg_count + t_split - len(segments)
+                    if close_gap is not None:
+                        segments, gaps_closed = _close_gaps(
+                            segments, tol, float(close_gap))
+                loops, used_edges, dead_edges = _trace_regions(segments, tol)
+                for lp in loops:
+                    add_region(lp, "traced")
+                # 外边界：面追踪中外部面沿顺时针（带符号面积为负），
+                # 内部面沿逆时针（为正）
+                for r in regions:
+                    if r["source"] == "traced" and r.pop("__signed", 0) < 0:
+                        r["is_outer"] = True
+
+            unmatched = []
+            if with_texts:
+                tl = {str(x) for x in text_layers} if text_layers else None
+                texts = []
+                for e in msp:
+                    if e.dxftype() not in ("TEXT", "MTEXT"):
+                        continue
+                    if tl is not None and e.dxf.layer not in tl:
+                        continue
+                    try:
+                        pt = (float(e.dxf.insert[0]), float(e.dxf.insert[1]))
+                    except Exception:  # noqa: BLE001
+                        continue
+                    texts.append({"text": str(e.dxf.text)[:50],
+                                  "point": [round(pt[0], 2), round(pt[1], 2)],
+                                  "_pt": pt})
+                for reg in regions:
+                    reg["texts"] = []
+                # 每个文字关联到含它的最小区域（嵌套取最内层）
+                for tx in texts:
+                    host = None
+                    for reg in regions:
+                        c = reg.get("_circle")
+                        if c is not None:
+                            hit = math.dist(tx["_pt"], (c[0], c[1])) <= c[2]
+                        else:
+                            hit = _point_in_poly(tx["_pt"], reg["_pts"])
+                        if hit and (host is None
+                                    or reg["area"] < host["area"]):
+                            host = reg
+                    if host is not None:
+                        host["texts"].append(
+                            {"text": tx["text"], "point": tx["point"]})
+                    else:
+                        unmatched.append(tx)
+
+            for reg in regions:
+                reg.pop("_pts", None)
+                reg.pop("_circle", None)
+                reg.pop("__signed", None)
+            regions.sort(key=lambda r: r["area"], reverse=True)
+            total = len(regions)
+            top = regions[:max(1, int(max_regions))]
+            for i, r in enumerate(top, 1):
+                r["id"] = i
+            for tx in unmatched:
+                tx.pop("_pt", None)
+            result = _ok(
+                path=meta["path"],
+                regions=top,
+                region_count=total,
+                truncated=total > len(top),
+                segments_total=seg_count,
+                t_junction_splits=t_split,
+                segments_merged=merged,
+                gaps_closed=gaps_closed,
+                segments_traced=used_edges,
+                segments_dead=dead_edges,
+                # 未闭合 = 拆分合并桥接后的线段数 − 被区域覆盖的 − 悬臂 2 环的
+                segments_open=max(0, seg_count + t_split - merged
+                                  + gaps_closed - used_edges - dead_edges),
+                unmatched_texts=unmatched[:100],
+                unmatched_count=len(unmatched),
+                unit_note="面积单位=绘图单位²（mm 绘图 ÷1e6 = m²）",
+            )
+        result.update(meta)
+        return result
+    except Exception as e:  # noqa: BLE001
+        return _err(f"{type(e).__name__}: {e}")
+
+
+EXTRACT_FIELDS = ["handle", "type", "layer", "text", "insert_x", "insert_y",
+                  "start_x", "start_y", "end_x", "end_y",
+                  "center_x", "center_y", "radius", "start_angle",
+                  "end_angle", "point_count", "closed", "points", "block",
+                  "pattern", "dimtype", "extra"]
+
+
+def _extract_row(e) -> dict:
+    """实体 → CSV 行（缺省字段留空，坐标 4 位小数）。"""
+    r = {"handle": e.dxf.handle, "type": e.dxftype(), "layer": e.dxf.layer}
+    t = e.dxftype()
+    try:
+        if t in ("TEXT", "MTEXT"):
+            r["text"] = str(e.dxf.text)
+            r["insert_x"] = round(float(e.dxf.insert[0]), 4)
+            r["insert_y"] = round(float(e.dxf.insert[1]), 4)
+        elif t == "LINE":
+            r.update(start_x=round(float(e.dxf.start[0]), 4),
+                     start_y=round(float(e.dxf.start[1]), 4),
+                     end_x=round(float(e.dxf.end[0]), 4),
+                     end_y=round(float(e.dxf.end[1]), 4))
+        elif t in ("CIRCLE", "ARC"):
+            r.update(center_x=round(float(e.dxf.center[0]), 4),
+                     center_y=round(float(e.dxf.center[1]), 4),
+                     radius=round(float(e.dxf.radius), 4))
+            if t == "ARC":
+                r.update(start_angle=round(float(e.dxf.start_angle), 4),
+                         end_angle=round(float(e.dxf.end_angle), 4))
+        elif t == "LWPOLYLINE":
+            pts = [(float(p[0]), float(p[1])) for p in e.get_points()]
+            r.update(point_count=len(pts), closed=bool(e.closed),
+                     points=";".join(f"{x},{y}" for x, y in pts))
+        elif t == "POLYLINE":
+            pts = [(float(v.dxf.location[0]), float(v.dxf.location[1]))
+                   for v in e.vertices]
+            r.update(point_count=len(pts), closed=bool(e.closed),
+                     points=";".join(f"{x},{y}" for x, y in pts))
+        elif t == "ELLIPSE":
+            r.update(center_x=round(float(e.dxf.center[0]), 4),
+                     center_y=round(float(e.dxf.center[1]), 4),
+                     extra=(f"major_axis={e.dxf.major_axis[0]},{e.dxf.major_axis[1]}"
+                            f" ratio={e.dxf.ratio}"))
+        elif t == "INSERT":
+            r.update(block=e.dxf.name,
+                     insert_x=round(float(e.dxf.insert[0]), 4),
+                     insert_y=round(float(e.dxf.insert[1]), 4))
+        elif t == "DIMENSION":
+            r["dimtype"] = int(e.dxf.dimtype)
+        elif t == "HATCH":
+            r["pattern"] = (e.dxf.pattern_name if e.dxf.pattern else "solid")
+    except Exception:  # noqa: BLE001
+        pass
+    return r
+
+
+@mcp.tool()
+def dxf_extract(
+    path: str,
+    out: str | None = None,
+    types: list[str] | None = None,
+    layer: str | None = None,
+    text_contains: str | None = None,
+) -> dict:
+    """【量】把实体几何批量导出成 CSV（utf-8 BOM，Excel/WPS 直接打开不乱码）。
+    解决"一次 MCP 响应装不下几百上千个实体"的问题：数据落盘成文件，
+    之后可用 excel/office-tools MCP 直接处理。DXF / DWG 均支持。
+
+    Args:
+        path: DXF / DWG 文件（DWG 经 LibreDWG 自动转读）。
+        out: 输出 CSV 路径；缺省为源文件同目录 <文件名>_extract.csv。
+        types: 类型过滤，如 ["TEXT","MTEXT","LINE"]；缺省 = 全部类型。
+        layer: 图层名过滤。
+        text_contains: TEXT/MTEXT 文字子串过滤。
+    CSV 列：handle, type, layer, text, insert_x, insert_y,
+    start_x, start_y, end_x, end_y, center_x, center_y, radius,
+    start_angle, end_angle, point_count, closed, points, block,
+    pattern, dimtype, extra（points = 顶点 "x,y;x,y;..."，坐标 4 位小数）。
+    """
+    try:
+        import csv
+
+        with _open(path) as (doc, meta):
+            p = Path(meta["path"])
+            msp = doc.modelspace()
+            ents = _match_entities(msp, types, layer, None)
+            if text_contains is not None:
+                tc = str(text_contains)
+                ents = [e for e in ents
+                        if e.dxftype() in ("TEXT", "MTEXT")
+                        and tc in str(e.dxf.text)]
+            rows = [_extract_row(e) for e in ents]
+            by_type: dict = {}
+            for r in rows:
+                by_type[r["type"]] = by_type.get(r["type"], 0) + 1
+            out_p = _resolve(out) if out else p.with_name(p.stem + "_extract.csv")
+            out_p.parent.mkdir(parents=True, exist_ok=True)
+            # utf-8-sig：BOM 让 Excel 正确识别 UTF-8（中文不乱码）
+            with open(out_p, "w", newline="", encoding="utf-8-sig") as f:
+                w = csv.DictWriter(f, fieldnames=EXTRACT_FIELDS, extrasaction="ignore")
+                w.writeheader()
+                w.writerows(rows)
+            result = _ok(path=meta["path"], out=str(out_p),
+                         exported=len(rows), by_type=by_type,
+                         note="utf-8 BOM 编码，Excel/WPS 直接打开；points 列 "
+                              "'x,y;x,y' 分号分隔")
+        result.update({k: v for k, v in meta.items() if k != "path"})
+        return result
+    except Exception as e:  # noqa: BLE001
+        return _err(f"{type(e).__name__}: {e}")
 
 
 def _dwg_to_dxf(p: Path, tmpdir: Path) -> tuple[Path, str]:
