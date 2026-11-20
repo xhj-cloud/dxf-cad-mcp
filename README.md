@@ -126,6 +126,19 @@ dsh（`~/.dsh/profiles/web/cordis.patch.yml`）：
 }
 ```
 
+## dsh skill
+
+`skills/dxf-cad/SKILL.md` 把本项目的量算配方沉淀成 dsh skill：房产图
+`layer=墙体 + close_gap=2500` 参数模板、单位判断（mm vs 测绘米坐标）、
+多楼层按 x 范围分层的汇总方法、与测绘权威表对照的偏差归因、21 工具速查
+与已知陷阱。在 dsh 里说「量 CAD 图面积 / 核对图纸和测绘表」即会触发。
+
+注册（源码在本仓库，软链到用户级 skill 根，改仓库即生效）：
+
+```bash
+ln -s /path/to/dxf-cad-mcp/skills/dxf-cad ~/.agents/skills/dxf-cad
+```
+
 ## 测试
 
 ```bash
@@ -181,6 +194,7 @@ dxf-cad-mcp/
 ├── test_client.py       # 端到端测试（第一批）
 ├── test_client2.py      # 端到端测试（第二批）
 ├── test_client3.py      # 端到端测试（量与核 + 实测房产图对照）
+├── skills/dxf-cad/      # dsh skill：量算配方（软链注册到 ~/.agents/skills）
 ├── 修复记录/            # 每次修复/更改的带日期 md 记录（README.md 为索引）
 ├── requirements.txt
 ├── pyproject.toml
