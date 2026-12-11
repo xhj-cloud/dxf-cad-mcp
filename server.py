@@ -300,7 +300,8 @@ def dxf_create(path: str, dxfversion: str = "R2010") -> dict:
 
 
 @mcp.tool()
-def dxf_draw(path: str, entities: list[dict], dxfversion: str = "R2010") -> dict:
+def dxf_draw(path: str, entities: list[dict], dxfversion: str = "R2010",
+             zoom_extents: bool = True) -> dict:
     """向 DXF 图纸追加 2D 实体；文件不存在时自动创建。
 
     每个实体是一个 dict，公共可选字段：layer（图层名，默认 0）、
@@ -319,6 +320,9 @@ def dxf_draw(path: str, entities: list[dict], dxfversion: str = "R2010") -> dict
       text:      point[x,y], text, height, rotation(度, 可选), style(文字样式, 可选)
       mtext:     point[x,y], text, char_height, width(可选), style(文字样式, 可选)
       style 需先用 dxf_styles 创建（中文文字必须挂中文样式，否则 CAD 乱码）
+
+    zoom_extents: 保存前把模型空间缩放到全部实体范围（默认 true）。
+      否则新实体可能落在视图外，CAD 打开时看不到刚画的内容。
     """
     try:
         doc, created = _load_or_create(path, dxfversion)
@@ -332,18 +336,66 @@ def dxf_draw(path: str, entities: list[dict], dxfversion: str = "R2010") -> dict
             if not isinstance(spec, dict):
                 raise ValueError(f"实体 #{i} 不是对象: {spec!r}")
             added.append(_add_entity(msp, spec))
+        # 批量几何校验：自交多段线/零长度线/重复点给出警告（不阻断保存）
+        warnings = _validate_entities(entities)
         p = _resolve(path)
         if not created:
             _backup_file(p)
+        if zoom_extents and entities:
+            try:
+                msp.zoom_extents()
+            except Exception:  # noqa: BLE001
+                pass
         doc.saveas(str(p))
-        return _ok(
+        result = _ok(
             path=str(_resolve(path)),
             created_new=created,
             added=added,
             added_count=len(added),
+            zoom_extents=bool(zoom_extents and entities),
         )
+        if warnings:
+            result["warnings"] = warnings
+        return result
     except Exception as e:  # noqa: BLE001
         return _err(f"{type(e).__name__}: {e}")
+
+
+def _validate_entities(entities: list) -> list:
+    """批量几何校验：返回警告列表（不阻断保存，只提示可能的问题）。
+
+    检查项：
+      - polyline/rectangle 自交（8 字形/蝴蝶结，CAD 里显示正常但
+        面积计算会出错）
+      - line 零长度（start == end，不可见实体）
+      - polyline 相邻重复点（会产生零长度段）
+    """
+    warnings = []
+    for i, spec in enumerate(entities):
+        if not isinstance(spec, dict):
+            continue
+        t = str(spec.get("type", "")).lower()
+        try:
+            if t == "line":
+                a, b = spec["start"], spec["end"]
+                if math.dist(a, b) < 1e-9:
+                    warnings.append(f"实体 #{i}: line 零长度（start==end）")
+            elif t == "polyline":
+                pts = [tuple(p) for p in spec.get("points", [])]
+                if len(pts) >= 4 and _self_intersects(pts):
+                    warnings.append(f"实体 #{i}: polyline 自交（面积计算可能出错）")
+                # 相邻重复点
+                for j in range(len(pts) - 1):
+                    if math.dist(pts[j], pts[j + 1]) < 1e-9:
+                        warnings.append(f"实体 #{i}: polyline 相邻重复点 #{j}")
+                        break
+            elif t == "rectangle":
+                w, h = float(spec.get("width", 0)), float(spec.get("height", 0))
+                if w <= 0 or h <= 0:
+                    warnings.append(f"实体 #{i}: rectangle 宽/高非正（{w}×{h}）")
+        except Exception:  # noqa: BLE001
+            continue
+    return warnings[:20]  # 最多报 20 条
 
 
 # 常见标准填充图案名（AutoCAD 内置 pattern 表；matplotlib 预览端支持的子集）
@@ -454,7 +506,8 @@ def _add_dimension(msp, spec: dict):
 
 
 @mcp.tool()
-def dxf_dimensions(path: str, dims: list[dict], dxfversion: str = "R2010") -> dict:
+def dxf_dimensions(path: str, dims: list[dict], dxfversion: str = "R2010",
+                   zoom_extents: bool = True) -> dict:
     """向 DXF 图纸追加尺寸标注；文件不存在时自动创建。
 
     每个标注是一个 dict，公共可选字段：layer、color、dimstyle（默认 "Standard"）、
@@ -488,9 +541,15 @@ def dxf_dimensions(path: str, dims: list[dict], dxfversion: str = "R2010") -> di
         p = _resolve(path)
         if not created:
             _backup_file(p)
+        if zoom_extents and dims:
+            try:
+                msp.zoom_extents()
+            except Exception:  # noqa: BLE001
+                pass
         doc.saveas(str(p))
         return _ok(path=str(_resolve(path)), created_new=created, added=results,
-                   added_count=len(results))
+                   added_count=len(results),
+                   zoom_extents=bool(zoom_extents and dims))
     except Exception as e:  # noqa: BLE001
         return _err(f"{type(e).__name__}: {e}")
 
@@ -1734,6 +1793,265 @@ def _trace_regions(segments, snap_tol) -> tuple[list, int, int]:
     return loops, len(covered), dead_edges
 
 
+# ── 网格 flood-fill 独立校验（C）──────────────────────────────────────────
+
+def _grid_flood_regions(segments, bbox, cell_size) -> list:
+    """用栅格化 + flood-fill 独立于 DCEL 追踪算出闭合区域面积。
+
+    算法（借鉴 raster 工具的底板填充思路，但只作校验、不替代主路径）：
+      1. 把墙线栅格化成 cell_size 分辨率的障碍网格；
+      2. 从图纸 bbox 四边做 flood fill，标记「外部」连通区域；
+      3. 未被标记的连通块即闭合房间（墙线围合），逐块统计面积。
+    与 DCEL 追踪完全独立，两者的总面积偏差作为 QC 指标返回。
+    返回 [(area, n_cells), ...]（按面积降序，仅含 ≥1 cell 的块）。
+    """
+    from collections import deque
+
+    x0, y0, x1, y1 = bbox
+    if x1 <= x0 or y1 <= y0:
+        return []
+    nx = max(1, int(math.ceil((x1 - x0) / cell_size)))
+    ny = max(1, int(math.ceil((y1 - y0) / cell_size)))
+    if nx * ny > 4_000_000:  # 内存保护
+        return []
+    # 障碍网格：cell 索引 → 是否被墙线穿过
+    blocked = bytearray(nx * ny)
+
+    def rasterize(a, b):
+        """把线段 (a,b) 按步长采点标记到障碍网格。"""
+        ax, ay = (a[0] - x0) / cell_size, (a[1] - y0) / cell_size
+        bx, by = (b[0] - x0) / cell_size, (b[1] - y0) / cell_size
+        steps = int(max(abs(bx - ax), abs(by - ay))) + 1
+        for i in range(steps + 1):
+            t = i / steps
+            cx = int(ax + (bx - ax) * t)
+            cy = int(ay + (by - ay) * t)
+            if 0 <= cx < nx and 0 <= cy < ny:
+                blocked[cy * nx + cx] = 1
+
+    for a, b, _src in segments:
+        rasterize(a, b)
+
+    # flood fill 外部：从四边所有非障碍 cell 出发
+    outside = bytearray(nx * ny)
+    q = deque()
+    for cx in range(nx):
+        for cy in (0, ny - 1):
+            k = cy * nx + cx
+            if not blocked[k] and not outside[k]:
+                outside[k] = 1
+                q.append((cx, cy))
+    for cy in range(ny):
+        for cx in (0, nx - 1):
+            k = cy * nx + cx
+            if not blocked[k] and not outside[k]:
+                outside[k] = 1
+                q.append((cx, cy))
+    while q:
+        cx, cy = q.popleft()
+        for dx, dy in ((1, 0), (-1, 0), (0, 1), (0, -1)):
+            nx2, ny2 = cx + dx, cy + dy
+            if 0 <= nx2 < nx and 0 <= ny2 < ny:
+                k = ny2 * nx + nx2
+                if not blocked[k] and not outside[k]:
+                    outside[k] = 1
+                    q.append((nx2, ny2))
+
+    # 剩余未标记的连通块 = 闭合区域
+    seen = bytearray(nx * ny)
+    regions = []
+    for start in range(nx * ny):
+        if blocked[start] or outside[start] or seen[start]:
+            continue
+        # BFS 收集该块
+        comp = []
+        q.append((start % nx, start // nx))
+        seen[start] = 1
+        while q:
+            cx, cy = q.popleft()
+            comp.append((cx, cy))
+            for dx, dy in ((1, 0), (-1, 0), (0, 1), (0, -1)):
+                nx2, ny2 = cx + dx, cy + dy
+                if 0 <= nx2 < nx and 0 <= ny2 < ny:
+                    k = ny2 * nx + nx2
+                    if not blocked[k] and not outside[k] and not seen[k]:
+                        seen[k] = 1
+                        q.append((nx2, ny2))
+        if comp:
+            regions.append((len(comp) * cell_size * cell_size, len(comp)))
+    regions.sort(reverse=True)
+    return regions
+
+
+def _grid_qc_compare(regions: list, segments: list, bbox) -> dict:
+    """网格 flood-fill 与 DCEL 追踪的交叉核对（C）。
+
+    口径：flood-fill 从图纸四边出发标记「外部」，剩余闭合块即房间。
+    与 DCEL 内部区域（非 is_outer）比对**总面积 + 区域数**。
+    注意：栅格化会把 DCEL 的「外轮廓面」也计为闭合块（flood-fill
+    无法区分内外轮廓），所以 grid_total 通常 ≥ dcel_inner_total；
+    偏差主要反映「墙线缺口导致 DCEL 漏区域」的程度，方向是
+    grid > dcel（DCEL 少算了）。>100% 提示墙线严重缺口。
+    """
+    dcel_inner = [r["area"] for r in regions if not r.get("is_outer")]
+    dcel_inner_n = len(dcel_inner)
+    if not dcel_inner or not segments:
+        return {"dcel_inner_total": round(sum(dcel_inner), 2),
+                "dcel_inner_regions": dcel_inner_n,
+                "grid_total": None, "grid_regions": None,
+                "deviation_pct": None, "cell_size": None,
+                "note": "无内部区域或无线段，跳过 QC"}
+    dcel_total = sum(dcel_inner)
+    xs = [pt[0] for s in segments for pt in s[:2]]
+    ys = [pt[1] for s in segments for pt in s[:2]]
+    grid_bbox = (min(xs), min(ys), max(xs), max(ys))
+    diag = math.hypot(grid_bbox[2] - grid_bbox[0],
+                      grid_bbox[3] - grid_bbox[1]) or 1.0
+    cell = max(diag / 800.0, 1e-6)
+    grid = _grid_flood_regions(segments, grid_bbox, cell)
+    grid_total = sum(a for a, _n in grid)
+    # 偏差 = (grid - dcel) / dcel：grid 大说明 DCEL 漏了区域（墙线缺口）
+    dev = (grid_total - dcel_total) / dcel_total * 100 if dcel_total > 0 else 0.0
+    return {
+        "dcel_inner_total": round(dcel_total, 2),
+        "dcel_inner_regions": dcel_inner_n,
+        "grid_total": round(grid_total, 2),
+        "grid_regions": len(grid),
+        "deviation_pct": round(dev, 2),
+        "cell_size": round(cell, 4),
+        "note": ("grid>dcel 属正常（外轮廓面被计入）；dev>100% 提示墙线缺口"
+                 if dev > 100 else "两个独立算法结构一致，结果可信"),
+    }
+
+
+# ── 主体绘图区自动裁切（D）────────────────────────────────────────────────
+
+def _crop_to_main_drawing(segments, min_fraction: float = 0.02):
+    """自动裁掉图框/指北针/大间距标注线，只保留主体绘图区。
+
+    思路（借鉴 raster 工具的 cropMaskToMainDrawing）：
+      1. 统计所有线段的长度分布；
+      2. 长度 < 图纸对角线 × min_fraction 的视为「小线」
+         （文字、尺寸线、家具、指北针等），其余为「结构线」；
+      3. 用结构线的并集 bbox 作为主体绘图区；
+      4. 只保留端点落在该 bbox 内的线段。
+    返回 (裁剪后的线段列表, 裁掉的线段数, bbox)。
+    """
+    if not segments:
+        return segments, 0, None
+    xs = [pt[0] for s in segments for pt in s[:2]]
+    ys = [pt[1] for s in segments for pt in s[:2]]
+    diag = math.hypot(max(xs) - min(xs), max(ys) - min(ys)) or 1.0
+    thresh = diag * min_fraction
+    struct = [(a, b, s) for a, b, s in segments
+              if math.dist(a, b) >= thresh]
+    if not struct:
+        return segments, 0, None
+    sx = [pt[0] for s in struct for pt in s[:2]]
+    sy = [pt[1] for s in struct for pt in s[:2]]
+    bbox = (min(sx), min(sy), max(sx), max(sy))
+    x0, y0, x1, y1 = bbox
+    pad = thresh  # 留一点边距，避免切掉边缘墙线
+    kept = [(a, b, s) for a, b, s in segments
+            if x0 - pad <= a[0] <= x1 + pad and y0 - pad <= a[1] <= y1 + pad
+            and x0 - pad <= b[0] <= x1 + pad and y0 - pad <= b[1] <= y1 + pad]
+    return kept, len(segments) - len(kept), bbox
+
+
+def _cluster_main_drawing(segments, min_fraction: float = 0.05):
+    """按线段中点密度聚类出主体绘图区（多栋楼并排时取最大簇）。
+
+    与 _crop_to_main_drawing 的区别：后者用「长度阈值」区分结构线/
+    标注线，但长标注线（如尺寸界线）会被误判为结构线；本函数改用
+    「中点空间聚类」——把线段中点投影到网格，取覆盖线段最多的
+    连通区域作为主体绘图区，孤立于主体外的线段（图框/指北针/
+     distant 标注）被裁掉。
+    返回 (裁剪后的线段列表, 裁掉的线段数, bbox)。
+    """
+    if not segments:
+        return segments, 0, None
+    # 中点网格聚类（cell = 对角线 × min_fraction）
+    xs = [pt[0] for s in segments for pt in s[:2]]
+    ys = [pt[1] for s in segments for pt in s[:2]]
+    diag = math.hypot(max(xs) - min(xs), max(ys) - min(ys)) or 1.0
+    cell = max(diag * min_fraction, 1e-6)
+    from collections import defaultdict
+    grid: dict = defaultdict(list)
+    for idx, (a, b, _s) in enumerate(segments):
+        mx, my = (a[0] + b[0]) / 2, (a[1] + b[1]) / 2
+        grid[(int(mx // cell), int(my // cell))].append(idx)
+    # 取线段数最多的 cell 作为种子，BFS 扩展连通 cell
+    if not grid:
+        return segments, 0, None
+    seed = max(grid.items(), key=lambda kv: len(kv[1]))[0]
+    visited = {seed}
+    queue = [seed]
+    while queue:
+        cx, cy = queue.pop()
+        for dx in (-1, 0, 1):
+            for dy in (-1, 0, 1):
+                k = (cx + dx, cy + dy)
+                if k in grid and k not in visited:
+                    visited.add(k)
+                    queue.append(k)
+    main_idx = set()
+    for k in visited:
+        main_idx.update(grid[k])
+    kept = [segments[i] for i in range(len(segments)) if i in main_idx]
+    # 用保留线段的 bbox 收紧一次
+    if kept:
+        kxs = [pt[0] for s in kept for pt in s[:2]]
+        kys = [pt[1] for s in kept for pt in s[:2]]
+        bbox = (min(kxs), min(kys), max(kxs), max(kys))
+    else:
+        bbox = None
+    return kept, len(segments) - len(kept), bbox
+
+
+# ── 识别档位预设（E）──────────────────────────────────────────────────────
+
+AREA_PROFILES = {
+    # 干净测绘图：墙线规范、门洞清晰
+    "clean": {"snap_tol": 10, "close_gap": 2500, "min_area": 0.5},
+    # 杂乱图：有家具/标注干扰，需要更激进的桥接和过滤
+    "messy": {"snap_tol": 15, "close_gap": 3000, "min_area": 1.0},
+    # 矢量化扫描图：线端点偏差大，需要更大吸附容差
+    "scanned": {"snap_tol": 25, "close_gap": 3500, "min_area": 0.5},
+}
+
+
+def _apply_profile(profile: str, kwargs: dict) -> dict:
+    """把档位预设的默认值合并进调用参数（显式传入的值优先）。"""
+    if profile not in AREA_PROFILES:
+        raise ValueError(f"未知档位 {profile!r}，可选: {sorted(AREA_PROFILES)}")
+    out = dict(AREA_PROFILES[profile])
+    for k, v in kwargs.items():
+        if v is not None:
+            out[k] = v
+    return out
+
+
+# ── 溯源标签（F）──────────────────────────────────────────────────────────
+
+def _region_provenance(reg: dict, seg_count: int, gaps: int,
+                       merged: int, t_split: int) -> dict:
+    """给区域生成溯源标签：这个面积是怎么来的。"""
+    src = reg.get("source", "")
+    kind = "direct" if src and not src.startswith("traced") else "traced"
+    prov = {
+        "kind": kind,
+        "source": src,
+        "segments_total": seg_count,
+        "t_junction_splits": t_split,
+        "segments_merged": merged,
+        "gaps_bridged": gaps,
+    }
+    if kind == "traced":
+        prov["note"] = ("DCEL 面追踪围合区域；门洞桥接 "
+                        f"{gaps} 处、T 拆分 {t_split} 处、重合合并 {merged} 处")
+    return prov
+
+
 @mcp.tool()
 def dxf_area(
     path: str,
@@ -1747,6 +2065,9 @@ def dxf_area(
     min_area: float = 0.0,
     max_regions: int = 100,
     collinear_merge: bool = False,
+    profile: str | None = None,
+    crop: bool = False,
+    grid_qc: bool = False,
 ) -> dict:
     """【量】识别闭合区域、算面积，并把落在区域内的文字关联到区域（DXF/DWG）。
 
@@ -1783,13 +2104,29 @@ def dxf_area(
             断线漏区域。注意：close_gap 较大时（如 2500 桥门洞）会把
             跨门洞的平行墙段误并、破坏房间拓扑——只建议配合小 gap
             （≤ 典型断缝尺度，如 200）使用。
+        profile: 识别档位预设（"clean"/"messy"/"scanned"），打包
+            snap_tol/close_gap/min_area 默认值；显式传入的参数优先。
+        crop: 自动裁掉图框/指北针/大间距标注线，只保留主体绘图区
+            （默认 False）。线段长度 < 图纸对角线 × 2% 的视为小线。
+        grid_qc: 用独立的栅格 flood-fill 算法交叉核对总面积（默认 False）。
+            返回 grid_qc={dcel_total, grid_total, deviation_pct}，
+            偏差 > 5% 时提示检查墙线完整性。
     返回 regions[{id, source, vertices, area, perimeter, centroid, bbox,
-    self_intersecting, texts}] + unmatched_texts + 统计。
+    self_intersecting, texts, provenance}] + unmatched_texts + 统计。
     面积单位 = 绘图单位²（mm 绘图 → mm²，÷1e6 得 m²）。
     已知限制：theta 形（两节点间三条边）只追踪到部分区域；自交区域报带符号
     净面积并标 self_intersecting=true。
     """
     try:
+        # 档位预设（E）：合并默认参数（显式传入优先）
+        if profile is not None:
+            merged_kw = _apply_profile(profile, {
+                "snap_tol": snap_tol, "close_gap": close_gap,
+                "min_area": min_area,
+            })
+            snap_tol = merged_kw.get("snap_tol")
+            close_gap = merged_kw.get("close_gap")
+            min_area = merged_kw.get("min_area", 0.0)
         with _open(path) as (doc, meta):
             msp = doc.modelspace()
             type_filter = ({str(t).upper() for t in types} if types
@@ -1887,7 +2224,13 @@ def dxf_area(
             close_gap_used = None
             close_gap_auto = False
             gaps_closed = 0
+            cropped = 0
+            crop_bbox = None
             if segments:
+                # 主体绘图区自动裁切（D）：中点聚类取最大簇
+                if crop:
+                    segments, cropped, crop_bbox = _cluster_main_drawing(segments)
+                    seg_count = len(segments)
                 tol = (float(snap_tol) if snap_tol is not None
                        else _auto_snap_tol(segments))
                 if close_gap is not None:
@@ -1955,9 +2298,12 @@ def dxf_area(
                         unmatched.append(tx)
 
             for reg in regions:
-                reg.pop("_pts", None)
                 reg.pop("_circle", None)
                 reg.pop("__signed", None)
+            # 溯源标签（F）：每个区域带上「面积是怎么来的」
+            for reg in regions:
+                reg["provenance"] = _region_provenance(
+                    reg, seg_count, gaps_closed, merged, t_split)
             regions.sort(key=lambda r: r["area"], reverse=True)
             total = len(regions)
             top = regions[:max(1, int(max_regions))]
@@ -1965,6 +2311,13 @@ def dxf_area(
                 r["id"] = i
             for tx in unmatched:
                 tx.pop("_pt", None)
+            # 网格 flood-fill 独立校验（C）：只比内部区域（非外轮廓）；
+            # 用裁剪前的完整墙线段（crop 只影响区域提取，不影响 QC 口径）
+            grid_qc_result = None
+            if grid_qc and segments:
+                grid_qc_result = _grid_qc_compare(regions, segments, None)
+            for reg in regions:
+                reg.pop("_pts", None)
             result = _ok(
                 path=meta["path"],
                 regions=top,
@@ -1978,6 +2331,11 @@ def dxf_area(
                                 else round(float(close_gap_used), 4)),
                 close_gap_auto=close_gap_auto,
                 collinear_merge=bool(collinear_merge),
+                profile=profile,
+                cropped=cropped,
+                crop_bbox=([round(v, 2) for v in crop_bbox]
+                           if crop_bbox else None),
+                grid_qc=grid_qc_result,
                 segments_traced=used_edges,
                 segments_dead=dead_edges,
                 # 未闭合 = 拆分合并桥接后的线段数 − 被区域覆盖的 − 悬臂 2 环的

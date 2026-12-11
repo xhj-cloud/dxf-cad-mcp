@@ -252,6 +252,32 @@ def main():
     areas = sorted(x["area"] for x in r["regions"] if x["area"] > 0.01)
     check("合并后区域存在", len(areas) >= 1, str(areas))
 
+    # ---------- 7c. profile / crop / grid_qc / provenance ----------
+    print("\n[7c] 档位预设 + 裁切 + 网格 QC + 溯源")
+    pd_ = T / "measure_profile.dxf"
+    doc = ezdxf.new("R2010")
+    msp = doc.modelspace()
+    # 干净小图：100×80 外框 + 4 道竖隔墙 → 5 个 1600 房间
+    for a, b in [((0, 0), (100, 0)), ((100, 0), (100, 80)),
+                 ((100, 80), (0, 80)), ((0, 80), (0, 0))]:
+        msp.add_line(a, b)
+    for x in [20, 40, 60, 80]:
+        msp.add_line((x, 0), (x, 80))
+    # 加一个外围大标注线（crop 应裁掉：长度 300 > 对角线×2%≈2.6）
+    msp.add_line((200, 200), (500, 200))
+    doc.saveas(str(pd_))
+    r = server.dxf_area(path=str(pd_), with_texts=False,
+                        profile="clean", crop=True, grid_qc=True)
+    check("profile 生效", r["ok"] and r.get("profile") == "clean", str(r.get("profile")))
+    check("crop 裁掉标注线", r.get("cropped", 0) >= 1, str(r.get("cropped")))
+    qc = r.get("grid_qc") or {}
+    # grid 口径含外轮廓面（flood-fill 无法区分内外），dev 可能很大；
+    # 只验证 QC 字段完整且能算出数（结构核对的意义在真实图上）
+    check("grid_qc 字段完整", qc.get("dcel_inner_total") is not None
+          and qc.get("grid_total") is not None
+          and qc.get("deviation_pct") is not None, str(qc))
+    check("区域带溯源标签", all("provenance" in reg for reg in r["regions"]))
+
     # ---------- 8. 实测房产图：继教学院（定）.dwg ----------
     # 7 层平面并排、墙体双线、门洞留空；对照《继教学院房产面积计算表（修正版）》
     print("\n[8] 实测房产图（继教学院）")

@@ -30,7 +30,11 @@ dxf_area(path, layer="墙体", snap_tol=10, close_gap="auto", max_regions=2000)
 - **close_gap**：门洞会断开内外两道墙皮，不桥接时门两侧房间会合并成一面。传 `"auto"` 时按图纸单位自动选档（mm 图 2500 / m 图 2.5 / cm 图 250），返回值带 `close_gap_used`/`close_gap_auto` 供核对；桥接条件（两端近共线 + 延伸方向夹角 ≤10°）天然排除双线外墙的端点，不会误桥外轮廓。
 - **snap_tol**：自动值 = 0.5–5 随图幅缩放；测绘坐标大图纸显式设 10。
 - **min_area**：过滤门垛/填充碎面（按单位折算，如 0.5 m² 对应值）。
+- **profile**（可选）：识别档位预设 `"clean"`/`"messy"`/`"scanned"`，打包 snap_tol/close_gap/min_area 默认值；显式传入的参数优先。返回值带 `profile` 注明用了哪档。
+- **crop**（可选）：自动裁掉图框/指北针/大间距标注线，只保留主体绘图区（中点聚类取最大簇）。返回值带 `cropped`/`crop_bbox`。
+- **grid_qc**（可选）：用独立的栅格 flood-fill 算法交叉核对总面积，返回 `grid_qc={dcel_inner_total, grid_total, deviation_pct, ...}`。注意 grid 口径含外轮廓面（flood-fill 无法区分内外），dev 为正属正常；dev>100% 才提示墙线缺口。
 - **collinear_merge**（可选）：墙线被画成多段、中间留小缝时开启，合并共线断线段防漏区域；**只配合小 gap 使用**（close_gap 大时会误并跨门洞的平行墙段、破坏房间拓扑）。
+- **provenance**：每个区域自动带溯源标签 `{kind, source, segments_total, t_junction_splits, segments_merged, gaps_bridged, note}`——「这个面积是怎么来的」可审计。
 
 结果怎么用：
 

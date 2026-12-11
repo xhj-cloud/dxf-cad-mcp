@@ -47,8 +47,8 @@
 | 工具 | 说明 |
 |------|------|
 | `dxf_create` | 创建空 DXF（版本 R12~R2018，默认 R2010） |
-| `dxf_draw` | 追加实体：line / polyline / rectangle / circle / arc / ellipse / point / text / mtext；文件不存在自动创建，引用的图层自动创建 |
-| `dxf_dimensions` | 追加尺寸标注：linear / aligned / radius / diameter / angular；返回每个标注的实测值 |
+| `dxf_draw` | 追加实体：line / polyline / rectangle / circle / arc / ellipse / point / text / mtext；文件不存在自动创建，引用的图层自动创建；保存前自动 zoom_extents（新实体不会落在视图外）；批量几何校验（零长度线/自交多段线/重复点给警告） |
+| `dxf_dimensions` | 追加尺寸标注：linear / aligned / radius / diameter / angular；返回每个标注的实测值；保存前自动 zoom_extents |
 | `dxf_hatch` | 追加填充：solid 实底 / ANSI31 等标准图案；闭合多边形边界 |
 | `dxf_splines` | 追加样条线（过拟合点集的 2/3 阶样条） |
 | `dxf_blocks` | 定义图块（内含 `dxf_draw` 同款实体）并插入引用（旋转/缩放） |
@@ -65,7 +65,7 @@
 | `dxf_styles` | 创建/更新/删除文字样式（中文显示正确的关键：挂宋体/黑体/楷体/仿宋/gbcbig 中文 TTF/SHX 字体） |
 | `dxf_roof_solve` | 【算图】同坡屋面交线求解（纯计算）：已知檐线 H 面投影 + 坡角 α，返回屋脊/檐沟 3D 交线，自动处理内凹檐线 |
 | `dxf_roof_three_view` | 【算图】同坡屋面三面投影（第一角法）：H/V/W 纸面坐标 + 逐段可见性 + 45° 辅助线，可直接喂 `dxf_draw` |
-| `dxf_area` | 【量】识别闭合区域算面积 + 文字关联（DXF/DWG）：闭合折线/圆/填充直接算；LINE 墙线走 DCEL 面追踪围合房间，8 字形拆分，`close_gap` 桥接门洞（支持 `"auto"` 按单位自动选档），`exclude_layers` 排除轴线等干扰层，`is_outer` 标外边界面，`collinear_merge` 合并共线断线段 |
+| `dxf_area` | 【量】识别闭合区域算面积 + 文字关联（DXF/DWG）：闭合折线/圆/填充直接算；LINE 墙线走 DCEL 面追踪围合房间，8 字形拆分，`close_gap` 桥接门洞（支持 `"auto"` 按单位自动选档），`exclude_layers` 排除轴线等干扰层，`is_outer` 标外边界面，`collinear_merge` 合并共线断线段，`profile` 档位预设（clean/messy/scanned），`crop` 主体绘图区自动裁切，`grid_qc` 网格 flood-fill 交叉核对，每个区域带 `provenance` 溯源标签 |
 | `dxf_extract` | 【核】把实体批量导出 CSV（utf-8-sig，Excel 直接打开）：按类型/图层/文字过滤，含几何摘要列，供面积表核对 |
 
 ## 快速开始
