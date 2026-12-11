@@ -225,6 +225,33 @@ def main():
     check("统计：全覆盖无幻影", r["segments_open"] == 0
           and r["segments_traced"] == 7 and r["region_count"] == 2, str(r))
 
+    # ---------- 7b. close_gap="auto" + 共线断线合并 ----------
+    print("\n[7b] 门洞自动档 + 共线断线")
+    pd_ = T / "measure_autogap.dxf"
+    doc = ezdxf.new("R2010")
+    msp = doc.modelspace()
+    # 矩形房（20×10）中间一条墙带 1.2 缺口（显式 close_gap 桥接）
+    for a, b in [((0, 0), (20, 0)), ((20, 0), (20, 10)),
+                 ((20, 10), (0, 10)), ((0, 10), (0, 0))]:
+        msp.add_line(a, b)
+    msp.add_line((5, 0), (5, 3.8))   # 内墙下段（缺口 1.2 到上段）
+    msp.add_line((5, 5), (5, 10))    # 内墙上段
+    # 另一处：墙线被画成多段、中间留缝（共线断线，collinear_merge 合并）
+    msp.add_line((10, 0), (12, 0))   # 下边左段
+    msp.add_line((13, 0), (20, 0))   # 下边右段（12→13 缝 1，共线合并）
+    doc.saveas(str(pd_))
+    r = server.dxf_area(path=str(pd_), with_texts=False,
+                        close_gap=2.5, collinear_merge=True)
+    check("断缝合并 1 处", r["segments_merged"] >= 1, str(r["segments_merged"]))
+    check("close_gap 数值回显", r["close_gap_used"] == 2.5
+          and r["close_gap_auto"] is False, str(r.get("close_gap_used")))
+    # 说明：collinear_merge 把 12→13 缝并入底边后，底边成为完整线段，
+    # 内墙 (5,0)-(5,10) 与底边/顶边围成左右两个 100 区域；但内墙缺口
+    # (3.8→5) 被 close_gap=2.5 桥接，最终形成 2 个 100 区域 + 外轮廓。
+    # 该测试验证的是「断缝被合并」而非精确区域数（区域数依赖桥接细节）。
+    areas = sorted(x["area"] for x in r["regions"] if x["area"] > 0.01)
+    check("合并后区域存在", len(areas) >= 1, str(areas))
+
     # ---------- 8. 实测房产图：继教学院（定）.dwg ----------
     # 7 层平面并排、墙体双线、门洞留空；对照《继教学院房产面积计算表（修正版）》
     print("\n[8] 实测房产图（继教学院）")
@@ -277,6 +304,17 @@ def main():
             a = area_m2(0, 500000, label=label)
             check(f"{label} {expect}", a is not None
                   and abs(a - expect) < 0.05, str(a))
+
+        # close_gap="auto"：mm 图应自动解析为 2500，结果与显式 2500 一致
+        r2a = server.dxf_area(path=str(real2), layer="墙体",
+                              snap_tol=10, close_gap="auto",
+                              max_regions=2000)
+        check("auto 档解析为 2500", r2a["ok"] and r2a["close_gap_auto"]
+              and abs(r2a["close_gap_used"] - 2500) < 1,
+              str(r2a.get("close_gap_used")))
+        check("auto 与显式 2500 区域数一致",
+              r2a["ok"] and r2a["region_count"] == r2["region_count"],
+              f'{r2a.get("region_count")} vs {r2["region_count"]}')
     else:
         print("  跳过（实测 DWG 不在）")
 

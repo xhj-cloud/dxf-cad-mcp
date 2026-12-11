@@ -27,7 +27,8 @@
 - 21 个 MCP 工具，覆盖完整 2D 绘图 + 编辑 + 测量/核对工作流（见下表）
 - **量与核**：`dxf_area` 识别闭合区域算面积并把区域内文字关联到区域
   （支持 DWG、墙体双线+门洞桥接、楼层/房间级核对）；`dxf_extract` 把
-  实体批量导出 CSV 供 Excel 核对
+  实体批量导出 CSV 供 Excel 核对；`close_gap="auto"` 按图纸单位自动选档，
+  `collinear_merge` 合并共线断线段（墙线画成多段留缝时防漏区域）
 - **屋面交线**：`dxf_roof_solve` / `dxf_roof_three_view` 同坡屋面交线求解与
   三面投影（第一角法），纸面坐标可直接喂 `dxf_draw`
 - **图层状态控制**：关闭（不显示不打印）/ 冻结（不显示且不参与重生成）/
@@ -64,7 +65,7 @@
 | `dxf_styles` | 创建/更新/删除文字样式（中文显示正确的关键：挂宋体/黑体/楷体/仿宋/gbcbig 中文 TTF/SHX 字体） |
 | `dxf_roof_solve` | 【算图】同坡屋面交线求解（纯计算）：已知檐线 H 面投影 + 坡角 α，返回屋脊/檐沟 3D 交线，自动处理内凹檐线 |
 | `dxf_roof_three_view` | 【算图】同坡屋面三面投影（第一角法）：H/V/W 纸面坐标 + 逐段可见性 + 45° 辅助线，可直接喂 `dxf_draw` |
-| `dxf_area` | 【量】识别闭合区域算面积 + 文字关联（DXF/DWG）：闭合折线/圆/填充直接算；LINE 墙线走 DCEL 面追踪围合房间，8 字形拆分，`close_gap` 桥接门洞，`exclude_layers` 排除轴线等干扰层，`is_outer` 标外边界面 |
+| `dxf_area` | 【量】识别闭合区域算面积 + 文字关联（DXF/DWG）：闭合折线/圆/填充直接算；LINE 墙线走 DCEL 面追踪围合房间，8 字形拆分，`close_gap` 桥接门洞（支持 `"auto"` 按单位自动选档），`exclude_layers` 排除轴线等干扰层，`is_outer` 标外边界面，`collinear_merge` 合并共线断线段 |
 | `dxf_extract` | 【核】把实体批量导出 CSV（utf-8-sig，Excel 直接打开）：按类型/图层/文字过滤，含几何摘要列，供面积表核对 |
 
 ## 快速开始
@@ -179,6 +180,9 @@ T 形节点房间追踪、120×90 网格 900 格、`dxf_extract` CSV、真实 DW
   自动合并）。**门洞**（墙体双线在门洞处断开、门两侧本应连通）需用
   `close_gap` 桥接，否则相邻房间会合并成一个大面；**轴线/楼梯踏步/尺寸线**
   等非墙体线会切断房间，用 `layer` 或 `exclude_layers` 只留墙体线。
+  `close_gap="auto"` 按图纸单位自动选档（mm 图 2500 / m 图 2.5 / cm 图 250）。
+  `collinear_merge=True` 合并共线断线段，但 close_gap 较大时会误并跨门洞的
+  平行墙段、破坏房间拓扑——只建议配合小 gap（≤ 典型断缝尺度）使用。
   自交区域报带符号净面积并标 `self_intersecting=true`；theta 形（两节点间
   三条边）可能只追踪到部分区域
 - `dxf_area` 面积单位 = 绘图单位²：mm 绘图 ÷1e6 = m²；**测绘米坐标**图

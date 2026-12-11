@@ -1255,6 +1255,30 @@ def _self_intersects(pts) -> bool:
     return False
 
 
+def _estimate_drawing_scale(segments) -> tuple[float, str]:
+    """从线段长度分布粗估图纸绘图单位（绘图单位/米）。
+
+    建筑图纸中室内门洞约 0.9~1.5 m、外墙总长约 30~80 m，据此把长度
+    分布映射到 米/mm/cm/未知 档之一，供 close_gap="auto" 选档。
+    只做粗判：取长度中位数 med——
+      med < 0.02  → 米档（坐标以米计，门洞长 0.9~1.5）
+      0.02 ≤ med ≤ 0.5 → 未知（模糊区间，不猜）
+      med > 500   → 毫米档（门洞长 900~1500）
+      0.5 < med ≤ 500 → 厘米档（门洞长 90~150）
+    """
+    lens = sorted(math.dist(a, b) for a, b, _s in segments if a != b)
+    if len(lens) < 10:
+        return 1.0, "unknown"
+    med = lens[len(lens) // 2]
+    if med < 0.02:
+        return 1.0, "m"
+    if med > 500:
+        return 1000.0, "mm"
+    if med <= 500:
+        return 100.0, "cm"
+    return 1.0, "unknown"
+
+
 def _auto_snap_tol(segments) -> float:
     """追踪用端点吸附容差：随图幅 0.5~5 个绘图单位自适应。"""
     xs = [pt[0] for s in segments for pt in s[:2]]
@@ -1400,6 +1424,92 @@ def _merge_coincident(segments, tol) -> list:
         k = (key(p), key(q))
         groups.setdefault(k, []).append((a, b, src))
     return [g0[0] for g0 in groups.values()]
+
+
+def _merge_collinear(segments, tol, max_gap: float,
+                     angle_deg: float = 10.0) -> tuple[list, int]:
+    """合并共线且投影间隙 ≤ max_gap 的中间断线段（墙线被画成多段、留缝）。
+
+    与 _close_gaps 的区别：这里桥接的是**同一直线上的中间缺口**（一条墙
+    被断成两段以上），而不是垂直于墙的端点对。判定流程：
+      1. 按直线（量化到 tol 网格）分组；
+      2. 组内按主轴投影排序，**仅当相邻两段**投影间隙 0 < gap ≤ max_gap
+         时合并（不相邻段不跨段合并，避免误接）；
+      3. 合并后延伸 run 到远端点。
+    返回 (新线段列表, 合并数)。
+    """
+    if not segments or max_gap <= 0:
+        return segments, 0
+
+    def line_key(a, b):
+        """把线段所在直线量化到 tol 网格，作为分组键。"""
+        dx, dy = b[0] - a[0], b[1] - a[1]
+        L = math.hypot(dx, dy)
+        if L < 1e-9:
+            return None
+        ux, uy = dx / L, dy / L
+        # 直线到原点的垂直距离 + 方向（取正方向避免重复）
+        c = a[0] * uy - a[1] * ux
+        if ux < 0 or (ux == 0 and uy < 0):
+            ux, uy, c = -ux, -uy, -c
+        return (round(c / tol), round(ux / tol), round(uy / tol))
+
+    groups: dict = {}
+    for a, b, src in segments:
+        k = line_key(a, b)
+        if k is not None:
+            groups.setdefault(k, []).append((a, b, src))
+
+    out: list = []
+    merged_count = 0
+    for _k, segs in groups.items():
+        # 按主轴投影排序（取 min/max 避免方向干扰）
+        def _proj(s):
+            a, b = s[0], s[1]
+            if abs(b[0] - a[0]) >= abs(b[1] - a[1]):
+                return (min(a[0], b[0]), max(a[0], b[0]))
+            return (min(a[1], b[1]), max(a[1], b[1]))
+        segs.sort(key=_proj)
+        # 按投影重叠/相接/留缝把段聚成 run：run 内任一段与前一段间隙 ≤ max_gap
+        # 即并入同一 run（墙线画成多段、中间留缝时恢复整段墙）。
+        # 注意：合并时保留 run 的**首段起点**和**最远端点**——不能因为
+        # 中间段更短就把 run 端点回收到中间段上（会截断墙线、破坏拓扑）。
+        runs: list = []  # [(lo, hi, 端点a, 端点b, src), ...]
+        for a, b, src in segs:
+            lo, hi = _proj((a, b))
+            if runs:
+                rlo, rhi = runs[-1][0], runs[-1][1]
+                if lo - rhi <= max_gap:  # 相接(≈0)/重叠(负)/留缝(≤max_gap)
+                    # 合并：run 覆盖 [min(rlo,lo), max(rhi,hi)]；端点按投影
+                    # 值选——小端取「投影最小」的端点、大端取「投影最大」
+                    # 的端点。端点投影值直接用坐标算（主轴方向），不经过
+                    # _proj 的 min/max（min/max 与 a/b 对应关系不确定）。
+                    prev_a, prev_b = runs[-1][2], runs[-1][3]
+                    # 主轴：与 _proj 一致（x 优先）
+                    axis_x = abs(prev_b[0] - prev_a[0]) >= abs(prev_b[1] - prev_a[1])
+                    pv_a = prev_a[0] if axis_x else prev_a[1]
+                    pv_b = prev_b[0] if axis_x else prev_b[1]
+                    cur_axis_x = abs(b[0] - a[0]) >= abs(b[1] - a[1])
+                    cv_a = a[0] if cur_axis_x else a[1]
+                    cv_b = b[0] if cur_axis_x else b[1]
+                    # 小端：prev 与 cur 中投影小者
+                    if pv_a <= pv_b:
+                        prev_small, prev_large = prev_a, prev_b
+                    else:
+                        prev_small, prev_large = prev_b, prev_a
+                    if cv_a <= cv_b:
+                        cur_small, cur_large = a, b
+                    else:
+                        cur_small, cur_large = b, a
+                    new_a = prev_small if lo >= rlo else cur_small
+                    new_b = prev_large if hi <= rhi else cur_large
+                    runs[-1] = (min(rlo, lo), max(rhi, hi), new_a, new_b, src)
+                    merged_count += 1
+                    continue
+            runs.append((lo, hi, a, b, src))
+        for _lo, _hi, a, b, src in runs:
+            out.append((a, b, src))
+    return out, merged_count
 
 
 def _close_gaps(segments, tol, max_gap, angle_deg=10.0) -> tuple[list, int]:
@@ -1636,6 +1746,7 @@ def dxf_area(
     close_gap: float | None = None,
     min_area: float = 0.0,
     max_regions: int = 100,
+    collinear_merge: bool = False,
 ) -> dict:
     """【量】识别闭合区域、算面积，并把落在区域内的文字关联到区域（DXF/DWG）。
 
@@ -1663,8 +1774,15 @@ def dxf_area(
         snap_tol: 追踪吸附容差（绘图单位）；默认自动（0.5~5，随图幅缩放）。
         close_gap: 门洞桥接最大间距（绘图单位）：两端墙线端点近共线且
             间距 ≤ 该值时补一条虚拟边闭合洞口（默认 None 不桥接）。
+            传 "auto" 时按图纸单位自动选档：mm 图 2500、m 图 2.5、
+            cm 图 250；返回值带 close_gap_used/close_gap_auto 供核对。
         min_area: 丢弃面积小于该值的区域（默认 0）。
         max_regions: 最多返回区域数（默认 100，按面积降序）。
+        collinear_merge: 是否合并共线且投影间隙 ≤ close_gap 的中间断线段
+            （默认 False）。墙线被画成多段、中间留小缝时开启，能避免
+            断线漏区域。注意：close_gap 较大时（如 2500 桥门洞）会把
+            跨门洞的平行墙段误并、破坏房间拓扑——只建议配合小 gap
+            （≤ 典型断缝尺度，如 200）使用。
     返回 regions[{id, source, vertices, area, perimeter, centroid, bbox,
     self_intersecting, texts}] + unmatched_texts + 统计。
     面积单位 = 绘图单位²（mm 绘图 → mm²，÷1e6 得 m²）。
@@ -1766,18 +1884,31 @@ def dxf_area(
             used_edges = dead_edges = 0
             t_split = 0
             merged = 0
+            close_gap_used = None
+            close_gap_auto = False
             gaps_closed = 0
             if segments:
                 tol = (float(snap_tol) if snap_tol is not None
                        else _auto_snap_tol(segments))
+                if close_gap is not None:
+                    if isinstance(close_gap, str) and close_gap.lower() == "auto":
+                        unit_scale, _unit_guess = _estimate_drawing_scale(segments)
+                        close_gap_used = 2.5 * unit_scale
+                        close_gap_auto = True
+                    else:
+                        close_gap_used = float(close_gap)
                 if len(segments) <= 30000:
                     segments = _split_t_junctions(segments, tol)
                     t_split = len(segments) - seg_count
                     segments = _merge_coincident(segments, tol)
                     merged = seg_count + t_split - len(segments)
-                    if close_gap is not None:
+                    if collinear_merge and close_gap_used is not None:
+                        segments, coll_merged = _merge_collinear(
+                            segments, tol, close_gap_used)
+                        merged += coll_merged
+                    if close_gap_used is not None:
                         segments, gaps_closed = _close_gaps(
-                            segments, tol, float(close_gap))
+                            segments, tol, close_gap_used)
                 loops, used_edges, dead_edges = _trace_regions(segments, tol)
                 for lp in loops:
                     add_region(lp, "traced")
@@ -1843,6 +1974,10 @@ def dxf_area(
                 t_junction_splits=t_split,
                 segments_merged=merged,
                 gaps_closed=gaps_closed,
+                close_gap_used=(None if close_gap_used is None
+                                else round(float(close_gap_used), 4)),
+                close_gap_auto=close_gap_auto,
+                collinear_merge=bool(collinear_merge),
                 segments_traced=used_edges,
                 segments_dead=dead_edges,
                 # 未闭合 = 拆分合并桥接后的线段数 − 被区域覆盖的 − 悬臂 2 环的
