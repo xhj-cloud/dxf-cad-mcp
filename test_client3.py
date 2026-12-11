@@ -276,7 +276,75 @@ def main():
     check("grid_qc 字段完整", qc.get("dcel_inner_total") is not None
           and qc.get("grid_total") is not None
           and qc.get("deviation_pct") is not None, str(qc))
-    check("区域带溯源标签", all("provenance" in reg for reg in r["regions"]))
+    check("管线统计带溯源", isinstance(r.get("pipeline_stats"), dict)
+          and "gaps_bridged" in r["pipeline_stats"], str(r.get("pipeline_stats")))
+
+    # ---------- 7d. 对抗性回归（单位估计/共线合并/幻影/悬臂统计）----------
+    print("\n[7d] 对抗性回归")
+    # 单位估计：几何优先（mm 图对角线大，压倒错误的 $INSUNITS=6）
+    doc_u = ezdxf.new("R2010")  # 默认 $INSUNITS=6（米），但下面画 mm 坐标
+    msp_u = doc_u.modelspace()
+    for a, b in [((0, 0), (10000, 0)), ((10000, 0), (10000, 8000)),
+                 ((10000, 8000), (0, 8000)), ((0, 8000), (0, 0))]:
+        msp_u.add_line(a, b)
+    import random as _rnd
+    _rnd.seed(42)
+    for _ in range(30):  # 家具短线拉低长度分布
+        x, y = _rnd.uniform(500, 9500), _rnd.uniform(500, 7500)
+        msp_u.add_line((x, y), (x + 400, y))
+    segs_u = [((float(e.dxf.start[0]), float(e.dxf.start[1])),
+               (float(e.dxf.end[0]), float(e.dxf.end[1])), "s")
+              for e in msp_u if e.dxftype() == "LINE"]
+    scale_u, unit_u, src_u = server._estimate_drawing_scale(doc_u, segs_u)
+    check("mm 图几何压倒错误头变量", unit_u == "mm" and scale_u == 1000.0,
+          f"{unit_u}/{src_u}")
+    # 米制图（小对角线）信 $INSUNITS
+    doc_m = ezdxf.new("R2010")
+    msp_m = doc_m.modelspace()
+    for a, b in [((0, 0), (30, 0)), ((30, 0), (30, 20)),
+                 ((30, 20), (0, 20)), ((0, 20), (0, 0))]:
+        msp_m.add_line(a, b)
+    segs_m = [((float(e.dxf.start[0]), float(e.dxf.start[1])),
+               (float(e.dxf.end[0]), float(e.dxf.end[1])), "s")
+              for e in msp_m if e.dxftype() == "LINE"]
+    _, unit_m, src_m = server._estimate_drawing_scale(doc_m, segs_m)
+    check("米制图信头变量", unit_m == "m", f"{unit_m}/{src_m}")
+
+    # 共线合并：垂直墙不得被并掉（方向量化塌缩回归）
+    perp = [((0, 0), (100, 0), "h1"), ((0, 0), (0, 100), "v1"),
+            ((200, 0), (300, 0), "h2"), ((0, 200), (0, 300), "v2")]
+    out_p, n_p = server._merge_collinear(perp, 25.0, 2500.0)
+    check("垂直墙不被并掉", len(out_p) == 2 and n_p == 2,
+          f"out={len(out_p)} merged={n_p}")  # h1+h2 并、v1+v2 并，横竖不互并
+
+    # 幻影区域：孤立悬臂链不产生 0 面积区域，dead 按边数计
+    pd_d = T / "measure_dead.dxf"
+    doc_d = ezdxf.new("R2010")
+    msp_d = doc_d.modelspace()
+    for a, b in [((0, 0), (10, 0)), ((10, 0), (10, 10)),
+                 ((10, 10), (0, 10)), ((0, 10), (0, 0))]:
+        msp_d.add_line(a, b)
+    for i in range(5):  # 5 段孤立悬臂链
+        msp_d.add_line((20 + i * 2, 20), (22 + i * 2, 20))
+    doc_d.saveas(str(pd_d))
+    r_d = server.dxf_area(path=str(pd_d), with_texts=False)
+    zero_areas = [reg for reg in r_d["regions"] if reg["area"] < 1e-6]
+    check("悬臂链无幻影区域", len(zero_areas) == 0, str(len(zero_areas)))
+    check("悬臂链 dead 按边数计", r_d.get("segments_dead") == 5,
+          str(r_d.get("segments_dead")))
+
+    # profile 单位感知：米制图 + clean 不会把 10 当 10 米吸附
+    pd_p = T / "measure_profile_m.dxf"
+    doc_p = ezdxf.new("R2010")
+    msp_p = doc_p.modelspace()
+    for a, b in [((0, 0), (30, 0)), ((30, 0), (30, 20)),
+                 ((30, 20), (0, 20)), ((0, 20), (0, 0)),
+                 ((10, 0), (10, 8)), ((10, 8.9), (10, 20))]:
+        msp_p.add_line(a, b)
+    doc_p.saveas(str(pd_p))
+    r_p = server.dxf_area(path=str(pd_p), with_texts=False, profile="clean")
+    check("米制图 profile 不毁灭吸附", r_p["ok"] and r_p.get("region_count") == 3,
+          f"regions={r_p.get('region_count')}")
 
     # ---------- 8. 实测房产图：继教学院（定）.dwg ----------
     # 7 层平面并排、墙体双线、门洞留空；对照《继教学院房产面积计算表（修正版）》

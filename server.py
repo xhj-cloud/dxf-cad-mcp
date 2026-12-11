@@ -1314,28 +1314,53 @@ def _self_intersects(pts) -> bool:
     return False
 
 
-def _estimate_drawing_scale(segments) -> tuple[float, str]:
-    """从线段长度分布粗估图纸绘图单位（绘图单位/米）。
+def _estimate_drawing_scale(doc=None, segments=None) -> tuple[float, str, str]:
+    """估计图纸绘图单位（绘图单位/米），供 close_gap="auto" / profile 选档。
 
-    建筑图纸中室内门洞约 0.9~1.5 m、外墙总长约 30~80 m，据此把长度
-    分布映射到 米/mm/cm/未知 档之一，供 close_gap="auto" 选档。
-    只做粗判：取长度中位数 med——
-      med < 0.02  → 米档（坐标以米计，门洞长 0.9~1.5）
-      0.02 ≤ med ≤ 0.5 → 未知（模糊区间，不猜）
-      med > 500   → 毫米档（门洞长 900~1500）
-      0.5 < med ≤ 500 → 厘米档（门洞长 90~150）
+    几何优先、头变量兜底：
+      - 线段包围盒对角线 > 500 → 明确是毫米图（建筑 mm 图对角线 ≥ 数千，
+        几何压倒 $INSUNITS——头变量可能与实际绘制单位不一致，如某些导出
+        工具默认 $INSUNITS=6 但坐标按毫米画）；
+      - 对角线 ≤ 500（米/厘米模糊区，几何判不出）→ 信 $INSUNITS 头变量
+        （文件显式声明的单位，此时通常与几何一致）；
+      - 头变量也没有 → 按对角线 + 线段长度 p90 粗判。
+
+    返回 (scale, unit, source)：
+      scale: 绘图单位/米（mm 图=1000，m 图=1，cm 图=100）
+      unit:  "mm"/"m"/"cm"/"in"/"unknown"
+      source: "geometry-diag"/"INSUNITS"/"length-p90"/"unknown"
     """
-    lens = sorted(math.dist(a, b) for a, b, _s in segments if a != b)
-    if len(lens) < 10:
-        return 1.0, "unknown"
-    med = lens[len(lens) // 2]
-    if med < 0.02:
-        return 1.0, "m"
-    if med > 500:
-        return 1000.0, "mm"
-    if med <= 500:
-        return 100.0, "cm"
-    return 1.0, "unknown"
+    # 几何信号：包围盒对角线 + 线段长度 p90
+    diag = p90 = None
+    if segments:
+        xs = [pt[0] for s in segments for pt in s[:2]]
+        ys = [pt[1] for s in segments for pt in s[:2]]
+        diag = math.hypot(max(xs) - min(xs), max(ys) - min(ys))
+        lens = sorted(math.dist(a, b) for a, b, _s in segments if a != b)
+        p90 = lens[min(len(lens) - 1, int(len(lens) * 0.9))] if lens else 0.0
+    # 1) 对角线 > 500 → 明确毫米图（几何压倒头变量）
+    if diag is not None and diag > 500:
+        return 1000.0, "mm", "geometry-diag"
+    # 2) $INSUNITS 头变量（对角线 ≤ 500 的米/厘米模糊区，信文件声明）
+    if doc is not None:
+        try:
+            iu = doc.header.get("$INSUNITS")
+        except Exception:  # noqa: BLE001
+            iu = None
+        # AC INSUNITS 标准码：1=英寸 4=毫米 5=厘米 6=米
+        insunits_map = {1: (0.0254, "in"), 4: (1000.0, "mm"),
+                        5: (100.0, "cm"), 6: (1.0, "m")}
+        if iu in insunits_map:
+            scale, unit = insunits_map[iu]
+            return scale, unit, "INSUNITS"
+    # 3) 长度 p90 粗判（头变量缺失时的最后兜底）
+    if p90 is not None:
+        if p90 < 5:
+            return 1.0, "m", "length-p90"
+        if p90 < 500:
+            return 100.0, "cm", "length-p90"
+        return 1000.0, "mm", "length-p90"
+    return 1.0, "unknown", "unknown"
 
 
 def _auto_snap_tol(segments) -> float:
@@ -1490,38 +1515,68 @@ def _merge_collinear(segments, tol, max_gap: float,
     """合并共线且投影间隙 ≤ max_gap 的中间断线段（墙线被画成多段、留缝）。
 
     与 _close_gaps 的区别：这里桥接的是**同一直线上的中间缺口**（一条墙
-    被断成两段以上），而不是垂直于墙的端点对。判定流程：
-      1. 按直线（量化到 tol 网格）分组；
-      2. 组内按主轴投影排序，**仅当相邻两段**投影间隙 0 < gap ≤ max_gap
-         时合并（不相邻段不跨段合并，避免误接）；
-      3. 合并后延伸 run 到远端点。
+    被断成两段以上），而不是垂直于墙的端点对。
+
+    共线判定（真共线，不用方向量化——量化塌缩会把水平/垂直墙并进同组、
+    整条墙线从输出里消失，已修复）：
+      - 端点到参考线（无限长直线）的垂直距离 ≤ tol；
+      - 两线段方向夹角 ≤ angle_deg（平行才可能共线）。
+    用并查集把互共线的段聚成簇，簇内按主轴投影排序，投影间隙
+    ≤ max_gap 的相邻段并入同一 run（相接/重叠/留缝都并）。
     返回 (新线段列表, 合并数)。
     """
     if not segments or max_gap <= 0:
         return segments, 0
 
-    def line_key(a, b):
-        """把线段所在直线量化到 tol 网格，作为分组键。"""
-        dx, dy = b[0] - a[0], b[1] - a[1]
+    n = len(segments)
+    parent = list(range(n))
+
+    def find(i):
+        while parent[i] != i:
+            parent[i] = parent[parent[i]]
+            i = parent[i]
+        return i
+
+    def union(i, j):
+        ri, rj = find(i), find(j)
+        if ri != rj:
+            parent[rj] = ri
+
+    cos_lim = math.cos(math.radians(angle_deg))
+
+    def collinear(s1, s2):
+        """两段是否共线：s2 端点到 s1 无限直线的距离 ≤ tol 且方向平行。"""
+        (x1, y1), (x2, y2), _ = s1
+        dx, dy = x2 - x1, y2 - y1
         L = math.hypot(dx, dy)
         if L < 1e-9:
-            return None
+            return False
         ux, uy = dx / L, dy / L
-        # 直线到原点的垂直距离 + 方向（取正方向避免重复）
-        c = a[0] * uy - a[1] * ux
-        if ux < 0 or (ux == 0 and uy < 0):
-            ux, uy, c = -ux, -uy, -c
-        return (round(c / tol), round(ux / tol), round(uy / tol))
+        for px, py in (s2[0], s2[1]):
+            # 点 (px,py) 到过 (x1,y1) 方向 (ux,uy) 的直线距离
+            d = abs((px - x1) * uy - (py - y1) * ux)
+            if d > tol:
+                return False
+        # 方向平行（|cos| ≥ cos_lim，含反向共线）
+        dx2, dy2 = s2[1][0] - s2[0][0], s2[1][1] - s2[0][1]
+        L2 = math.hypot(dx2, dy2)
+        if L2 < 1e-9:
+            return False
+        dot = abs((ux * dx2 + uy * dy2) / L2)
+        return dot >= cos_lim
 
-    groups: dict = {}
-    for a, b, src in segments:
-        k = line_key(a, b)
-        if k is not None:
-            groups.setdefault(k, []).append((a, b, src))
+    for i in range(n):
+        for j in range(i + 1, n):
+            if collinear(segments[i], segments[j]):
+                union(i, j)
+
+    clusters: dict = {}
+    for i in range(n):
+        clusters.setdefault(find(i), []).append(segments[i])
 
     out: list = []
     merged_count = 0
-    for _k, segs in groups.items():
+    for _root, segs in clusters.items():
         # 按主轴投影排序（取 min/max 避免方向干扰）
         def _proj(s):
             a, b = s[0], s[1]
@@ -1529,37 +1584,28 @@ def _merge_collinear(segments, tol, max_gap: float,
                 return (min(a[0], b[0]), max(a[0], b[0]))
             return (min(a[1], b[1]), max(a[1], b[1]))
         segs.sort(key=_proj)
-        # 按投影重叠/相接/留缝把段聚成 run：run 内任一段与前一段间隙 ≤ max_gap
-        # 即并入同一 run（墙线画成多段、中间留缝时恢复整段墙）。
-        # 注意：合并时保留 run 的**首段起点**和**最远端点**——不能因为
-        # 中间段更短就把 run 端点回收到中间段上（会截断墙线、破坏拓扑）。
+        # 投影间隙 ≤ max_gap 的相邻段并入同一 run
         runs: list = []  # [(lo, hi, 端点a, 端点b, src), ...]
         for a, b, src in segs:
             lo, hi = _proj((a, b))
             if runs:
                 rlo, rhi = runs[-1][0], runs[-1][1]
                 if lo - rhi <= max_gap:  # 相接(≈0)/重叠(负)/留缝(≤max_gap)
-                    # 合并：run 覆盖 [min(rlo,lo), max(rhi,hi)]；端点按投影
-                    # 值选——小端取「投影最小」的端点、大端取「投影最大」
-                    # 的端点。端点投影值直接用坐标算（主轴方向），不经过
-                    # _proj 的 min/max（min/max 与 a/b 对应关系不确定）。
+                    # 合并：run 覆盖 [min(rlo,lo), max(rhi,hi)]。端点按
+                    # **各端点自身的投影值**选——小端取投影最小的端点、
+                    # 大端取投影最大的端点。注意必须分别算 a、b 两点的
+                    # 投影（不能把两点当线段喂 _proj 取 min/max——那样
+                    # min/max 与端点的对应关系是错的，会把墙线缩成零
+                    # 长度段、破坏拓扑）。
+                    def _p1(pt):
+                        return pt[0] if abs(b[0] - a[0]) >= abs(b[1] - a[1]) else pt[1]
                     prev_a, prev_b = runs[-1][2], runs[-1][3]
-                    # 主轴：与 _proj 一致（x 优先）
-                    axis_x = abs(prev_b[0] - prev_a[0]) >= abs(prev_b[1] - prev_a[1])
-                    pv_a = prev_a[0] if axis_x else prev_a[1]
-                    pv_b = prev_b[0] if axis_x else prev_b[1]
-                    cur_axis_x = abs(b[0] - a[0]) >= abs(b[1] - a[1])
-                    cv_a = a[0] if cur_axis_x else a[1]
-                    cv_b = b[0] if cur_axis_x else b[1]
-                    # 小端：prev 与 cur 中投影小者
-                    if pv_a <= pv_b:
-                        prev_small, prev_large = prev_a, prev_b
-                    else:
-                        prev_small, prev_large = prev_b, prev_a
-                    if cv_a <= cv_b:
-                        cur_small, cur_large = a, b
-                    else:
-                        cur_small, cur_large = b, a
+                    pv_a, pv_b = _p1(prev_a), _p1(prev_b)
+                    cv_a, cv_b = _p1(a), _p1(b)
+                    prev_small = prev_a if pv_a <= pv_b else prev_b
+                    prev_large = prev_b if pv_a <= pv_b else prev_a
+                    cur_small = a if cv_a <= cv_b else b
+                    cur_large = b if cv_a <= cv_b else a
                     new_a = prev_small if lo >= rlo else cur_small
                     new_b = prev_large if hi <= rhi else cur_large
                     runs[-1] = (min(rlo, lo), max(rhi, hi), new_a, new_b, src)
@@ -1577,9 +1623,14 @@ def _close_gaps(segments, tol, max_gap, angle_deg=10.0) -> tuple[list, int]:
     房产图墙体为双线（内/外皮），门洞处两皮线都断开（门框短柱除外），
     平面图在洞口处没有边 → 门两侧房间在拓扑上是同一个面，追踪会合并。
     桥接条件（同时满足）：
-      - p、q 各自是墙线端点，0 < |pq| ≤ max_gap 且未被线段直接连接
+      - p、q 各自是墙线端点，tol < |pq| ≤ max_gap 且未被线段直接连接
       - p 处有一条入边，其「越过 p 的延长方向」与 p→q 夹角 < angle_deg
       - q 处有一条入边，其「越过 q 的延长方向」与 q→p 夹角 < angle_deg
+
+    端点用 snap cell 的**均值代表点**算对齐方向（不是原始端点）：双线墙
+    的内外两皮在窗洞处也共线、间距也在门洞量级，原始端点桥接会把两皮
+    都桥了 → 窗洞两侧房间被并成一个面（继教学院 701-703 实测回归）。
+    代表点的轻微偏移恰好能避开外皮误桥，是经验证的安全行为。
     返回 (新线段列表, 桥接数)。
     """
     def cell(pt):
@@ -1685,12 +1736,17 @@ def _trace_regions(segments, snap_tol) -> tuple[list, int, int]:
         return [], 0, 0
 
     def split_figure8(pts):
-        """路径中重复经过某节点（悬臂往返/8 字形）→ 拆成闭合区域，递归处理。"""
+        """路径中重复经过某节点（悬臂往返/8 字形）→ 拆成闭合区域，递归处理。
+
+        返回 (real, degenerate)：real 是 |signed area| ≥ 1e-9 的有效区域，
+        degenerate 是 0 面积退化部分（悬臂链往返/8 字形的尾巴）——后者
+        不算区域，其边应计入 dead_edges 而非 covered。
+        """
         pts = list(pts)
         if len(pts) >= 2 and cell(pts[0]) == cell(pts[-1]):
             pts = pts[:-1]  # 面闭合时追加的起点重复点
         if len(pts) < 3:
-            return []
+            return [], []
 
         def _split_once(p):
             seen: dict = {}
@@ -1704,11 +1760,16 @@ def _trace_regions(segments, snap_tol) -> tuple[list, int, int]:
             return None
         parts = _split_once(list(pts))
         if parts is None:
-            return [list(pts)] if len(pts) >= 3 else []
-        out = []
-        for p in parts:
-            out.extend(split_figure8(p))
-        return out
+            cand = [list(pts)] if len(pts) >= 3 else []
+        else:
+            cand = []
+            for p in parts:
+                r, d = split_figure8(p)
+                cand.extend(r)
+                cand.extend(d)
+        real = [p for p in cand if abs(_shoelace_area(p)) >= 1e-9]
+        degen = [p for p in cand if abs(_shoelace_area(p)) < 1e-9]
+        return real, degen
 
     used_f = [False] * (2 * E)  # 2i = a→b, 2i+1 = b→a
 
@@ -1751,7 +1812,7 @@ def _trace_regions(segments, snap_tol) -> tuple[list, int, int]:
 
     loops: list = []
     loop_edge_sets: list = []
-    dead_edges = 0
+    dead_edge_set: set = set()  # 退化 walk（悬臂链/碎片）消耗的无向边
     for f0 in range(2 * E):
         if used_f[f0]:
             continue
@@ -1779,17 +1840,22 @@ def _trace_regions(segments, snap_tol) -> tuple[list, int, int]:
             # 中途经过起点节点（那里挂悬臂）时继续走，不截断
             path_pts.append(e["bp"] if f % 2 == 0 else e["ap"])
             cur = e["b"] if f % 2 == 0 else e["a"]
-        parts = split_figure8(path_pts)
-        if not parts:
-            dead_edges += 1  # 只形成 2 环（孤立悬臂边）
+        real_parts, degen_parts = split_figure8(path_pts)
+        if not real_parts:
+            # 整个 walk 只产生退化部分（孤立悬臂链/尺寸界线碎片）：
+            # 所有 walked 边计入 dead，不进 covered
+            dead_edge_set.update(walked_edges)
             continue
-        for lp in parts:
+        # 有真实区域：真实区域的边进 covered（loop_edge_sets）
+        for lp in real_parts:
             loops.append(lp)
             loop_edge_sets.append(walked_edges)
 
     covered: set = set()
     for s in loop_edge_sets:
         covered |= s
+    # dead_edges = 退化 walk 消耗的无向边数（不含被真实区域覆盖的边）
+    dead_edges = len(dead_edge_set - covered)
     return loops, len(covered), dead_edges
 
 
@@ -1910,8 +1976,18 @@ def _grid_qc_compare(regions: list, segments: list, bbox) -> dict:
     cell = max(diag / 800.0, 1e-6)
     grid = _grid_flood_regions(segments, grid_bbox, cell)
     grid_total = sum(a for a, _n in grid)
-    # 偏差 = (grid - dcel) / dcel：grid 大说明 DCEL 漏了区域（墙线缺口）
+    # 偏差 = (grid - dcel) / dcel：grid 大说明 DCEL 漏了区域（墙线缺口）；
+    # grid 小说明栅格化漏了直接区域（现已把直接区域边界喂进栅格，负偏差
+    # 通常意味着墙线本身有缺口）。用 |dev| 判断，正负都标记。
     dev = (grid_total - dcel_total) / dcel_total * 100 if dcel_total > 0 else 0.0
+    abs_dev = abs(dev)
+    if abs_dev > 100:
+        note = ("偏差过大：grid>dcel 提示 DCEL 漏区域（墙线缺口/门洞未桥接），"
+                "grid<dcel 提示栅格化漏区域——检查图纸")
+    elif abs_dev > 20:
+        note = ("偏差中等：可能是多层平面粘连或栅格化误差，建议人工抽查")
+    else:
+        note = "两个独立算法结构一致，结果可信"
     return {
         "dcel_inner_total": round(dcel_total, 2),
         "dcel_inner_regions": dcel_inner_n,
@@ -1919,53 +1995,19 @@ def _grid_qc_compare(regions: list, segments: list, bbox) -> dict:
         "grid_regions": len(grid),
         "deviation_pct": round(dev, 2),
         "cell_size": round(cell, 4),
-        "note": ("grid>dcel 属正常（外轮廓面被计入）；dev>100% 提示墙线缺口"
-                 if dev > 100 else "两个独立算法结构一致，结果可信"),
+        "note": note,
     }
 
 
 # ── 主体绘图区自动裁切（D）────────────────────────────────────────────────
 
-def _crop_to_main_drawing(segments, min_fraction: float = 0.02):
-    """自动裁掉图框/指北针/大间距标注线，只保留主体绘图区。
-
-    思路（借鉴 raster 工具的 cropMaskToMainDrawing）：
-      1. 统计所有线段的长度分布；
-      2. 长度 < 图纸对角线 × min_fraction 的视为「小线」
-         （文字、尺寸线、家具、指北针等），其余为「结构线」；
-      3. 用结构线的并集 bbox 作为主体绘图区；
-      4. 只保留端点落在该 bbox 内的线段。
-    返回 (裁剪后的线段列表, 裁掉的线段数, bbox)。
-    """
-    if not segments:
-        return segments, 0, None
-    xs = [pt[0] for s in segments for pt in s[:2]]
-    ys = [pt[1] for s in segments for pt in s[:2]]
-    diag = math.hypot(max(xs) - min(xs), max(ys) - min(ys)) or 1.0
-    thresh = diag * min_fraction
-    struct = [(a, b, s) for a, b, s in segments
-              if math.dist(a, b) >= thresh]
-    if not struct:
-        return segments, 0, None
-    sx = [pt[0] for s in struct for pt in s[:2]]
-    sy = [pt[1] for s in struct for pt in s[:2]]
-    bbox = (min(sx), min(sy), max(sx), max(sy))
-    x0, y0, x1, y1 = bbox
-    pad = thresh  # 留一点边距，避免切掉边缘墙线
-    kept = [(a, b, s) for a, b, s in segments
-            if x0 - pad <= a[0] <= x1 + pad and y0 - pad <= a[1] <= y1 + pad
-            and x0 - pad <= b[0] <= x1 + pad and y0 - pad <= b[1] <= y1 + pad]
-    return kept, len(segments) - len(kept), bbox
-
-
 def _cluster_main_drawing(segments, min_fraction: float = 0.05):
     """按线段中点密度聚类出主体绘图区（多栋楼并排时取最大簇）。
 
-    与 _crop_to_main_drawing 的区别：后者用「长度阈值」区分结构线/
-    标注线，但长标注线（如尺寸界线）会被误判为结构线；本函数改用
-    「中点空间聚类」——把线段中点投影到网格，取覆盖线段最多的
-    连通区域作为主体绘图区，孤立于主体外的线段（图框/指北针/
-     distant 标注）被裁掉。
+    用「中点空间聚类」区分主体绘图区与外围标注/图框：把线段中点投影
+    到网格，取覆盖线段最多的连通区域作为主体绘图区，孤立于主体外的
+    线段（图框/指北针/远距离标注）被裁掉。比「长度阈值」可靠——长
+    标注线（如尺寸界线）不会被误判为结构线。
     返回 (裁剪后的线段列表, 裁掉的线段数, bbox)。
     """
     if not segments:
@@ -2011,45 +2053,13 @@ def _cluster_main_drawing(segments, min_fraction: float = 0.05):
 # ── 识别档位预设（E）──────────────────────────────────────────────────────
 
 AREA_PROFILES = {
-    # 干净测绘图：墙线规范、门洞清晰
+    # 干净测绘图：墙线规范、门洞清晰（值为毫米基准，按图纸单位缩放）
     "clean": {"snap_tol": 10, "close_gap": 2500, "min_area": 0.5},
     # 杂乱图：有家具/标注干扰，需要更激进的桥接和过滤
     "messy": {"snap_tol": 15, "close_gap": 3000, "min_area": 1.0},
     # 矢量化扫描图：线端点偏差大，需要更大吸附容差
     "scanned": {"snap_tol": 25, "close_gap": 3500, "min_area": 0.5},
 }
-
-
-def _apply_profile(profile: str, kwargs: dict) -> dict:
-    """把档位预设的默认值合并进调用参数（显式传入的值优先）。"""
-    if profile not in AREA_PROFILES:
-        raise ValueError(f"未知档位 {profile!r}，可选: {sorted(AREA_PROFILES)}")
-    out = dict(AREA_PROFILES[profile])
-    for k, v in kwargs.items():
-        if v is not None:
-            out[k] = v
-    return out
-
-
-# ── 溯源标签（F）──────────────────────────────────────────────────────────
-
-def _region_provenance(reg: dict, seg_count: int, gaps: int,
-                       merged: int, t_split: int) -> dict:
-    """给区域生成溯源标签：这个面积是怎么来的。"""
-    src = reg.get("source", "")
-    kind = "direct" if src and not src.startswith("traced") else "traced"
-    prov = {
-        "kind": kind,
-        "source": src,
-        "segments_total": seg_count,
-        "t_junction_splits": t_split,
-        "segments_merged": merged,
-        "gaps_bridged": gaps,
-    }
-    if kind == "traced":
-        prov["note"] = ("DCEL 面追踪围合区域；门洞桥接 "
-                        f"{gaps} 处、T 拆分 {t_split} 处、重合合并 {merged} 处")
-    return prov
 
 
 @mcp.tool()
@@ -2105,28 +2115,27 @@ def dxf_area(
             跨门洞的平行墙段误并、破坏房间拓扑——只建议配合小 gap
             （≤ 典型断缝尺度，如 200）使用。
         profile: 识别档位预设（"clean"/"messy"/"scanned"），打包
-            snap_tol/close_gap/min_area 默认值；显式传入的参数优先。
-        crop: 自动裁掉图框/指北针/大间距标注线，只保留主体绘图区
-            （默认 False）。线段长度 < 图纸对角线 × 2% 的视为小线。
+            snap_tol/close_gap/min_area 默认值（毫米基准，按图纸单位
+            自动缩放——米制图不会把 10 当 10 米吸附）；显式传入的
+            参数优先。返回值带 profile/unit_guess/unit_source 供核对。
+        crop: 自动裁掉图框/指北针/远距离标注线，只保留主体绘图区
+            （默认 False）。用线段中点空间聚类取最大簇（不是长度阈值，
+            长标注线不会被误判为结构线）。
         grid_qc: 用独立的栅格 flood-fill 算法交叉核对总面积（默认 False）。
-            返回 grid_qc={dcel_total, grid_total, deviation_pct}，
-            偏差 > 5% 时提示检查墙线完整性。
+            栅格化用「墙线段 + 直接区域（闭合多段线/圆/填充）边界段」，
+            返回 grid_qc={dcel_inner_total, grid_total, deviation_pct, ...}。
+            grid 口径含外轮廓面（flood-fill 无法区分内外），dev 为正属
+            正常；|dev| > 100% 提示墙线严重缺口/门洞未桥接。
     返回 regions[{id, source, vertices, area, perimeter, centroid, bbox,
-    self_intersecting, texts, provenance}] + unmatched_texts + 统计。
+    self_intersecting, texts}] + unmatched_texts + 统计（含全局
+    pipeline_stats：T 拆分/重合合并/门洞桥接总次数——是全图级计数，
+    不是单区域属性）。
     面积单位 = 绘图单位²（mm 绘图 → mm²，÷1e6 得 m²）。
     已知限制：theta 形（两节点间三条边）只追踪到部分区域；自交区域报带符号
-    净面积并标 self_intersecting=true。
+    净面积并标 self_intersecting=true；线段数 > 30000 时跳过拆分/合并/
+    桥接直接追踪（返回值 preprocess_skipped=true 标记）。
     """
     try:
-        # 档位预设（E）：合并默认参数（显式传入优先）
-        if profile is not None:
-            merged_kw = _apply_profile(profile, {
-                "snap_tol": snap_tol, "close_gap": close_gap,
-                "min_area": min_area,
-            })
-            snap_tol = merged_kw.get("snap_tol")
-            close_gap = merged_kw.get("close_gap")
-            min_area = merged_kw.get("min_area", 0.0)
         with _open(path) as (doc, meta):
             msp = doc.modelspace()
             type_filter = ({str(t).upper() for t in types} if types
@@ -2134,6 +2143,7 @@ def dxf_area(
 
             regions: list = []
             segments: list = []
+            direct_boundary_segs: list = []  # 直接区域（闭合多段线/圆/填充）的边界段，供 grid_qc 用
 
             def add_region(pts, src):
                 if len(pts) < 3:
@@ -2144,6 +2154,11 @@ def dxf_area(
                     return
                 per = sum(math.dist(pts[i], pts[(i + 1) % len(pts)])
                           for i in range(len(pts)))
+                # 记录直接区域的边界段（供 grid_qc 栅格化，避免 QC 漏算）
+                n = len(pts)
+                for i in range(n):
+                    direct_boundary_segs.append(
+                        (pts[i], pts[(i + 1) % n], src))
                 regions.append({
                     "source": src,
                     "__signed": signed,
@@ -2193,6 +2208,13 @@ def dxf_area(
                         if math.pi * r * r < float(min_area or 0):
                             continue
                         cx, cy = float(e.dxf.center[0]), float(e.dxf.center[1])
+                        # 圆边界用 32 边形近似喂给 grid_qc 栅格化
+                        cpts = [(cx + r * math.cos(2 * math.pi * i / 32),
+                                 cy + r * math.sin(2 * math.pi * i / 32))
+                                for i in range(32)]
+                        for i in range(32):
+                            direct_boundary_segs.append(
+                                (cpts[i], cpts[(i + 1) % 32], src))
                         regions.append({
                             "source": src,
                             "vertices": None,
@@ -2226,16 +2248,38 @@ def dxf_area(
             gaps_closed = 0
             cropped = 0
             crop_bbox = None
+            preprocess_skipped = False
+            unit_scale, unit_guess, unit_source = (1.0, "unknown", "unknown")
             if segments:
                 # 主体绘图区自动裁切（D）：中点聚类取最大簇
                 if crop:
                     segments, cropped, crop_bbox = _cluster_main_drawing(segments)
                     seg_count = len(segments)
+                # 单位估计（$INSUNITS 优先，长度 p90 兜底）——profile 与
+                # close_gap="auto" 都靠它把毫米基准的默认值换算到绘图单位
+                unit_scale, unit_guess, unit_source = _estimate_drawing_scale(
+                    doc, segments)
+                # 档位预设（E）：snap_tol/close_gap 默认值是**毫米基准**，
+                # 按图纸单位换算到绘图单位（mm 图 ×1、cm 图 ×0.01、
+                # m 图 ×0.001）。注意方向：米制图纸 snap_tol=10mm 应是
+                # 0.01（不是 10 米！）——乘 unit_scale 会反过来把毫米当
+                # 米，已修复。min_area 默认值是 **m² 基准**，换算到
+                # 绘图单位² 要 × unit_scale²（m 图 ×1、cm 图 ×1e4、
+                # mm 图 ×1e6）。
+                if profile is not None:
+                    prof = AREA_PROFILES[profile]
+                    mm_to_unit = unit_scale / 1000.0
+                    if snap_tol is None:
+                        snap_tol = prof["snap_tol"] * mm_to_unit
+                    if close_gap is None:
+                        close_gap = prof["close_gap"] * mm_to_unit
+                    # min_area：m² 基准 → 绘图单位²
+                    if min_area == 0.0:
+                        min_area = prof["min_area"] * unit_scale ** 2
                 tol = (float(snap_tol) if snap_tol is not None
                        else _auto_snap_tol(segments))
                 if close_gap is not None:
                     if isinstance(close_gap, str) and close_gap.lower() == "auto":
-                        unit_scale, _unit_guess = _estimate_drawing_scale(segments)
                         close_gap_used = 2.5 * unit_scale
                         close_gap_auto = True
                     else:
@@ -2252,6 +2296,8 @@ def dxf_area(
                     if close_gap_used is not None:
                         segments, gaps_closed = _close_gaps(
                             segments, tol, close_gap_used)
+                else:
+                    preprocess_skipped = True
                 loops, used_edges, dead_edges = _trace_regions(segments, tol)
                 for lp in loops:
                     add_region(lp, "traced")
@@ -2300,10 +2346,16 @@ def dxf_area(
             for reg in regions:
                 reg.pop("_circle", None)
                 reg.pop("__signed", None)
-            # 溯源标签（F）：每个区域带上「面积是怎么来的」
-            for reg in regions:
-                reg["provenance"] = _region_provenance(
-                    reg, seg_count, gaps_closed, merged, t_split)
+            # 溯源标签（F）：全局管线统计（不是单区域属性——桥接/拆分/
+            # 合并计数是全图级的，放到每个区域上会误导，故命名 pipeline_stats）
+            pipeline_stats = {
+                "segments_total": seg_count,
+                "t_junction_splits": t_split,
+                "segments_merged": merged,
+                "gaps_bridged": gaps_closed,
+                "note": ("全图管线统计：T 拆分/重合合并/门洞桥接的总次数；"
+                         "单个区域的边界由哪些边构成见 source"),
+            }
             regions.sort(key=lambda r: r["area"], reverse=True)
             total = len(regions)
             top = regions[:max(1, int(max_regions))]
@@ -2312,10 +2364,12 @@ def dxf_area(
             for tx in unmatched:
                 tx.pop("_pt", None)
             # 网格 flood-fill 独立校验（C）：只比内部区域（非外轮廓）；
-            # 用裁剪前的完整墙线段（crop 只影响区域提取，不影响 QC 口径）
+            # 栅格化用「墙线段 + 直接区域边界段」（crop 后的 segments），
+            # 否则闭合多段线/圆/填充围成的区域会被 QC 漏算 → 负偏差误报
             grid_qc_result = None
-            if grid_qc and segments:
-                grid_qc_result = _grid_qc_compare(regions, segments, None)
+            if grid_qc and (segments or direct_boundary_segs):
+                qc_segs = list(segments) + list(direct_boundary_segs)
+                grid_qc_result = _grid_qc_compare(regions, qc_segs, None)
             for reg in regions:
                 reg.pop("_pts", None)
             result = _ok(
@@ -2332,6 +2386,10 @@ def dxf_area(
                 close_gap_auto=close_gap_auto,
                 collinear_merge=bool(collinear_merge),
                 profile=profile,
+                unit_guess=unit_guess,
+                unit_source=unit_source,
+                preprocess_skipped=preprocess_skipped,
+                pipeline_stats=pipeline_stats,
                 cropped=cropped,
                 crop_bbox=([round(v, 2) for v in crop_bbox]
                            if crop_bbox else None),

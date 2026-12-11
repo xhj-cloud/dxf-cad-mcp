@@ -27,14 +27,14 @@ dxf_area(path, layer="墙体", snap_tol=10, close_gap="auto", max_regions=2000)
 为什么每个参数都要（省掉任何一个都会量错）：
 
 - **layer**：轴线、楼梯踏步、家具、标注等干扰线横穿房间，会把不同房间并成一个大区域；必须只留墙线。
-- **close_gap**：门洞会断开内外两道墙皮，不桥接时门两侧房间会合并成一面。传 `"auto"` 时按图纸单位自动选档（mm 图 2500 / m 图 2.5 / cm 图 250），返回值带 `close_gap_used`/`close_gap_auto` 供核对；桥接条件（两端近共线 + 延伸方向夹角 ≤10°）天然排除双线外墙的端点，不会误桥外轮廓。
+- **close_gap**：门洞会断开内外两道墙皮，不桥接时门两侧房间会合并成一面。传 `"auto"` 时按图纸单位自动选档（mm 图 2500 / m 图 2.5 / cm 图 250）——**几何对角线优先**（mm 图对角线 ≥ 数千，压倒可能错误的 `$INSUNITS`），小对角线（米/厘米模糊区）才信 `$INSUNITS` 头变量；返回值带 `close_gap_used`/`close_gap_auto`/`unit_guess`/`unit_source` 供核对。桥接用 snap cell 均值代表点算对齐方向（不是原始端点——双线墙的窗洞处两皮也共线、间距也在门洞量级，原始端点会把两皮都桥了、窗洞两侧房间被并成一个面，继教学院 701-703 实测回归）。
 - **snap_tol**：自动值 = 0.5–5 随图幅缩放；测绘坐标大图纸显式设 10。
 - **min_area**：过滤门垛/填充碎面（按单位折算，如 0.5 m² 对应值）。
-- **profile**（可选）：识别档位预设 `"clean"`/`"messy"`/`"scanned"`，打包 snap_tol/close_gap/min_area 默认值；显式传入的参数优先。返回值带 `profile` 注明用了哪档。
-- **crop**（可选）：自动裁掉图框/指北针/大间距标注线，只保留主体绘图区（中点聚类取最大簇）。返回值带 `cropped`/`crop_bbox`。
-- **grid_qc**（可选）：用独立的栅格 flood-fill 算法交叉核对总面积，返回 `grid_qc={dcel_inner_total, grid_total, deviation_pct, ...}`。注意 grid 口径含外轮廓面（flood-fill 无法区分内外），dev 为正属正常；dev>100% 才提示墙线缺口。
-- **collinear_merge**（可选）：墙线被画成多段、中间留小缝时开启，合并共线断线段防漏区域；**只配合小 gap 使用**（close_gap 大时会误并跨门洞的平行墙段、破坏房间拓扑）。
-- **provenance**：每个区域自动带溯源标签 `{kind, source, segments_total, t_junction_splits, segments_merged, gaps_bridged, note}`——「这个面积是怎么来的」可审计。
+- **profile**（可选）：识别档位预设 `"clean"`/`"messy"`/`"scanned"`，打包 snap_tol/close_gap/min_area 默认值（**毫米基准，按图纸单位自动缩放**——米制图 snap_tol=10mm 是 0.01 不是 10 米）；显式传入的参数优先。返回值带 `profile` 注明用了哪档。
+- **crop**（可选）：自动裁掉图框/指北针/远距离标注线，只保留主体绘图区（线段中点空间聚类取最大簇，不是长度阈值——长标注线不会被误判为结构线）。返回值带 `cropped`/`crop_bbox`。
+- **grid_qc**（可选）：用独立的栅格 flood-fill 算法交叉核对总面积，返回 `grid_qc={dcel_inner_total, grid_total, deviation_pct, ...}`。栅格化用「墙线段 + 直接区域（闭合多段线/圆/填充）边界段」（否则直接区域被漏算 → 负偏差误报）。grid 口径含外轮廓面（flood-fill 无法区分内外），dev 为正属正常；|dev|>100% 提示墙线缺口、20~100% 提示粘连/栅格化误差。
+- **collinear_merge**（可选）：墙线被画成多段、中间留小缝时开启，合并共线断线段防漏区域。共线判定是**真共线**（端点到参考线垂直距离 ≤ tol 且方向夹角 ≤ 10°，并查集聚类）——不是方向量化（量化塌缩会把横竖墙并进同组、整条墙线消失）。**只配合小 gap 使用**（close_gap 大时会误并跨门洞的平行墙段、破坏房间拓扑）。
+- **pipeline_stats**：返回值带**全局**管线统计 `{segments_total, t_junction_splits, segments_merged, gaps_bridged, note}`——是全图级计数（不是单区域属性，故不放在每个区域上）。0 面积幻影环（悬臂链往返退化环）自动丢弃、不计入区域；孤立悬臂链的 dead 边按边数计（`segments_dead`），`segments_open` 公式守恒。
 
 结果怎么用：
 
