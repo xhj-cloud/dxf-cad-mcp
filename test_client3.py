@@ -445,6 +445,19 @@ def main():
     ca = [reg for reg in ra["regions"] if reg["source"].startswith("circle")][0]
     check("dxf_area 圆面积 ×factor²", abs(ca["area"] - 4 * math.pi * 4) < 0.01,
           str(ca["area"]))
+    # 9a-ext. 缩放后头部 extents 必须有效（修「缩放后打开是空白图」bug：
+    #         ezdxf saveas 会用 msp.dxf.extmin/extmax 覆盖头部，DWG 转来常是哨兵值）
+    docE = ezdxf.readfile(str(pd_))
+    mnE, mxE = docE.header.get("$EXTMIN"), docE.header.get("$EXTMAX")
+    check("缩放后 $EXTMIN 非哨兵值",
+          mnE is not None and mnE[0] < 1e19 and mnE[1] < 1e19, str(mnE))
+    check("缩放后 $EXTMAX 非哨兵值",
+          mxE is not None and mxE[0] < 1e19, str(mxE))
+    check("extents 包住几何 (0,0)~(20,20)",
+          bool(mnE) and bool(mxE)
+          and abs(mnE[0] - 0) < 1 and abs(mnE[1] - 0) < 1
+          and abs(mxE[0] - 20) < 1 and abs(mxE[1] - 20) < 1,
+          f"{mnE}~{mxE}")
 
     # 9b. factor 直接倍数（缩小 0.5）
     pd2 = T / "scale_unit2.dxf"

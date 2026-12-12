@@ -276,6 +276,29 @@ def _load_or_create(path: str, dxfversion: str = "R2010"):
     return ezdxf.new(dxfversion=dxfversion), True
 
 
+def _sync_modelspace_extents(doc) -> None:
+    """把模型空间真实包围盒写回 msp.dxf.extmin/extmax 与头部 $EXTMIN/$EXTMAX。
+
+    「缩放/编辑后打开是空白图」的根因：ezdxf 的 saveas() 每次保存都会调
+    update_extents()，它把 msp.dxf.extmin/extmax（BLOCK_RECORD 属性）抄进头部
+    $EXTMIN/$EXTMAX。而 LibreDWG 从 DWG 转来的图这两个属性常是哨兵值(±1e20)，
+    于是保存后头部范围非法 → CAD 按其取景就找不到几何 → 整图空白。
+    任何改动模型空间的工具在 saveas 前都应调用本函数。
+    """
+    try:
+        msp = doc.modelspace()
+        b = bbox.extents(msp, fast=True)
+        if b is None or not (math.isfinite(b.extmin.x)
+                             and math.isfinite(b.extmax.x)):
+            return
+        msp.dxf.extmin = (b.extmin.x, b.extmin.y, 0.0)
+        msp.dxf.extmax = (b.extmax.x, b.extmax.y, 0.0)
+        doc.header["$EXTMIN"] = (b.extmin.x, b.extmin.y, 0.0)
+        doc.header["$EXTMAX"] = (b.extmax.x, b.extmax.y, 0.0)
+    except Exception:  # noqa: BLE001
+        pass
+
+
 @mcp.tool()
 def dxf_create(path: str, dxfversion: str = "R2010") -> dict:
     """创建一个新的空 DXF 文件。
@@ -342,10 +365,7 @@ def dxf_draw(path: str, entities: list[dict], dxfversion: str = "R2010",
         if not created:
             _backup_file(p)
         if zoom_extents and entities:
-            try:
-                msp.zoom_extents()
-            except Exception:  # noqa: BLE001
-                pass
+            _sync_modelspace_extents(doc)
         doc.saveas(str(p))
         result = _ok(
             path=str(_resolve(path)),
@@ -542,10 +562,7 @@ def dxf_dimensions(path: str, dims: list[dict], dxfversion: str = "R2010",
         if not created:
             _backup_file(p)
         if zoom_extents and dims:
-            try:
-                msp.zoom_extents()
-            except Exception:  # noqa: BLE001
-                pass
+            _sync_modelspace_extents(doc)
         doc.saveas(str(p))
         return _ok(path=str(_resolve(path)), created_new=created, added=results,
                    added_count=len(results),
@@ -607,6 +624,7 @@ def dxf_hatch(path: str, hatches: list[dict], dxfversion: str = "R2010") -> dict
         p = _resolve(path)
         if not created:
             _backup_file(p)
+        _sync_modelspace_extents(doc)
         doc.saveas(str(p))
         return _ok(path=str(_resolve(path)), created_new=created, added=added,
                    added_count=len(added))
@@ -645,6 +663,7 @@ def dxf_splines(path: str, splines: list[dict], dxfversion: str = "R2010") -> di
         p = _resolve(path)
         if not created:
             _backup_file(p)
+        _sync_modelspace_extents(doc)
         doc.saveas(str(p))
         return _ok(path=str(_resolve(path)), created_new=created, added=added,
                    added_count=len(added))
@@ -705,6 +724,7 @@ def dxf_blocks(path: str, blocks: list[dict] | None = None, refs: list[dict] | N
         p = _resolve(path)
         if not created:
             _backup_file(p)
+        _sync_modelspace_extents(doc)
         doc.saveas(str(p))
         return _ok(path=str(_resolve(path)), created_new=created,
                    blocks_made=made, refs_inserted=inserted)
@@ -1053,6 +1073,7 @@ def dxf_delete(
             msp.delete_entity(e)
             by_type[e.dxftype()] = by_type.get(e.dxftype(), 0) + 1
         _backup_file(p)
+        _sync_modelspace_extents(doc)
         doc.saveas(str(p))
         return _ok(path=str(p), deleted=len(targets), by_type=by_type,
                    backup=".bak1（dxf_restore 可回滚）")
@@ -1183,6 +1204,7 @@ def dxf_modify(
             return _err("没有给出任何修改参数"
                         "（layer/color/linetype/text/move/rotate_deg/scale 至少一项）")
         _backup_file(p)
+        _sync_modelspace_extents(doc)
         doc.saveas(str(p))
         return _ok(path=str(p), modified=len(targets), applied=applied,
                    backup=".bak1（dxf_restore 可回滚）")
@@ -1308,6 +1330,7 @@ def dxf_scale(
                         f"（layer={layer!r} 过滤后为空，或文件无模型空间实体）")
 
         _backup_file(p)
+        _sync_modelspace_extents(doc)
         doc.saveas(str(p))
         return _ok(
             path=str(p),
