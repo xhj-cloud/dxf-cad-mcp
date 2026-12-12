@@ -295,6 +295,12 @@ def _sync_modelspace_extents(doc) -> None:
         msp.dxf.extmax = (b.extmax.x, b.extmax.y, 0.0)
         doc.header["$EXTMIN"] = (b.extmin.x, b.extmin.y, 0.0)
         doc.header["$EXTMAX"] = (b.extmax.x, b.extmax.y, 0.0)
+        # limits 同坑：update_limits() 保存时用 msp.dxf.limmin/limmax 覆盖头部，
+        # 只设头部无效；一并写回 BLOCK_RECORD 属性，使 limits 窗口也能框住内容
+        msp.dxf.limmin = (b.extmin.x, b.extmin.y)
+        msp.dxf.limmax = (b.extmax.x, b.extmax.y)
+        doc.header["$LIMMIN"] = (b.extmin.x, b.extmin.y)
+        doc.header["$LIMMAX"] = (b.extmax.x, b.extmax.y)
     except Exception:  # noqa: BLE001
         pass
 
