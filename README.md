@@ -24,11 +24,13 @@
 
 ## 特性
 
-- 21 个 MCP 工具，覆盖完整 2D 绘图 + 编辑 + 测量/核对工作流（见下表）
+- 22 个 MCP 工具，覆盖完整 2D 绘图 + 编辑 + 测量/核对工作流（见下表）
 - **量与核**：`dxf_area` 识别闭合区域算面积并把区域内文字关联到区域
   （支持 DWG、墙体双线+门洞桥接、楼层/房间级核对）；`dxf_extract` 把
   实体批量导出 CSV 供 Excel 核对；`close_gap="auto"` 按图纸单位自动选档，
   `collinear_merge` 合并共线断线段（墙线画成多段留缝时防漏区域）
+- **图纸缩放**：`dxf_scale` 按用户告知的比例（1:20→1:10 或直接倍数）整体/
+  按图层缩放几何，半径/字高/块引用/填充图案/标注测量值自动等比更新
 - **屋面交线**：`dxf_roof_solve` / `dxf_roof_three_view` 同坡屋面交线求解与
   三面投影（第一角法），纸面坐标可直接喂 `dxf_draw`
 - **图层状态控制**：关闭（不显示不打印）/ 冻结（不显示且不参与重生成）/
@@ -42,7 +44,7 @@
 - PNG 预览 + 矢量 PDF 导出（auto 自适应或 A4/A3/A2 横版）
 - 中文渲染：启动时自动注册系统 CJK 字体，中文标注/文字预览不空白
 
-## 工具列表（21 个）
+## 工具列表（22 个）
 
 | 工具 | 说明 |
 |------|------|
@@ -57,6 +59,7 @@
 | `dxf_query` | 查找实体（按类型/图层/handle/文字子串），返回 handle + 类型 + 图层 + 摘要；编辑类工具的前置定位 |
 | `dxf_delete` | 删除实体（handle/类型/图层；删 DIMENSION 时同步清空其 *D 图形块） |
 | `dxf_modify` | 修改实体：图层/颜色/线型/文字内容 + 移动/绕点旋转/绕点缩放 |
+| `dxf_scale` | **图纸缩放**：按用户告知的比例整体/按图层缩放几何（`factor` 倍数 或 `from_scale`/`to_scale` 即 1:N 的 N，factor=from/to）；半径/字高/块引用/填充图案/标注测量值自动等比更新；缩放参数缺失会报错提示先问用户 |
 | `dxf_restore` | 从自动滚动备份（.bak1 最新 ~ .bak5 最旧）恢复文件 |
 | `dxf_render` | 渲染 PNG 预览（ezdxf + matplotlib，不需要打开 CAD） |
 | `dxf_export_pdf` | 导出矢量 PDF（线条/文字保持矢量，可 auto 自适应或 A4/A3/A2 横版） |
@@ -148,11 +151,15 @@ ln -s /path/to/dxf-cad-mcp/skills/dxf-cad ~/.agents/skills/dxf-cad
 .venv/bin/python test_client3.py    # 端到端（量与核）：面积追踪/文字关联/CSV/DWG/实测房产图
 ```
 
-`test_client3.py` 含 8 个 section、56 项断言：闭合折线/圆/填充直接面积、
+`test_client3.py` 含 12 个 section、72 项断言：闭合折线/圆/填充直接面积、
 T 形节点房间追踪、120×90 网格 900 格、`dxf_extract` CSV、真实 DWG（弘毅1）、
-悬臂线段、以及**继教学院 7 层实测房产图**（墙体双线+门洞桥接，楼层轮廓与
-`继教学院房产面积计算表（修正版）.docx` 逐层对照：2/5/7 楼轮廓与 6 个房间
-面积精确到 0.01）。实测 DWG 不在本机时自动跳过该 section。
+悬臂线段、门洞自动档+共线断线、profile/crop/grid_qc/溯源、对抗性回归
+（单位估计/共线真判定/幻影过滤/悬臂统计）、**继教学院 7 层实测房产图**
+（墙体双线+门洞桥接，楼层轮廓与 `继教学院房产面积计算表（修正版）.docx`
+逐层对照：2/5/7 楼轮廓与 6 个房间面积精确到 0.01）、以及 **`dxf_scale`
+图纸缩放**（from/to 与 factor 两模式、layer 过滤、scale_about 中心、
+HATCH 图案非双重缩放、dxf_area 测量随缩放 ×factor²、备份回滚）。
+实测 DWG 不在本机时自动跳过该 section。
 
 测试产物输出到 `test_output/`（已 gitignore）。
 
@@ -198,7 +205,7 @@ T 形节点房间追踪、120×90 网格 900 格、`dxf_extract` CSV、真实 DW
 
 ```
 dxf-cad-mcp/
-├── server.py            # MCP 服务器（21 个工具：绘图/编辑/测量/核对/屋面）
+├── server.py            # MCP 服务器（22 个工具：绘图/编辑/测量/核对/屋面/缩放）
 ├── examples/
 │   └── quickstart.py    # 直调示例（无需 MCP 协议）
 ├── test_client.py       # 端到端测试（第一批）

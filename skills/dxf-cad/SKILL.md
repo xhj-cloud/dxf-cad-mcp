@@ -1,11 +1,11 @@
 ---
 name: dxf-cad
-description: 用 dxf-cad MCP 的 21 个工具测量、核对、编辑 DXF/DWG 图纸：房产平面图面积量算（墙体层 + 门洞桥接 + 房间号文字关联）、闭合区域面积计算、实体查询与 CSV 导出、同坡屋面交线/三面投影、画图与标注。只要用户提到「量 CAD 图面积」「平面图房间面积」「DWG 量房」「核对图纸和测绘表」「DWG 转 CSV/PDF」「屋面交线」「画平面图」这类任务，即使没点名 dxf/dwg，也应使用此 skill。触发词：CAD 面积、平面图面积、DWG 量房、房产图测量、墙体面积、房间面积计算、dxf、dwg、ezdxf、量房。
+description: 用 dxf-cad MCP 的 22 个工具测量、核对、编辑、缩放 DXF/DWG 图纸：房产平面图面积量算（墙体层 + 门洞桥接 + 房间号文字关联）、闭合区域面积计算、实体查询与 CSV 导出、同坡屋面交线/三面投影、画图与标注、图纸按比例缩放。只要用户提到「量 CAD 图面积」「平面图房间面积」「DWG 量房」「核对图纸和测绘表」「DWG 转 CSV/PDF」「屋面交线」「画平面图」「图纸缩放/改比例/1:20 改 1:10」这类任务，即使没点名 dxf/dwg，也应使用此 skill。触发词：CAD 面积、平面图面积、DWG 量房、房产图测量、墙体面积、房间面积计算、图纸缩放、改比例、dxf、dwg、ezdxf、量房。
 ---
 
 # CAD 图纸量算与编辑（dxf-cad MCP）
 
-前提：dxf-cad MCP 已连接（21 个 dxf_* 工具，参数细节看工具自身描述）。DWG 文件另需 LibreDWG（`brew install libredwg`），缺失时工具会返回安装提示。
+前提：dxf-cad MCP 已连接（22 个 dxf_* 工具，参数细节看工具自身描述）。DWG 文件另需 LibreDWG（`brew install libredwg`），缺失时工具会返回安装提示。
 
 ## 第一步：摸清图纸（任何任务前先做）
 
@@ -54,6 +54,42 @@ dxf_area(path, layer="墙体", snap_tol=10, close_gap="auto", max_regions=2000)
   - 外皮面外漏（+2–6%）→ 外皮口径 vs 墙中/内皮口径。
 - 每个偏差给出具体解释（哪个房间、差多少、什么原因），不要只报偏差率。
 
+## 图纸缩放（dxf_scale）—— 参数必须由用户告知
+
+把图纸从当前比例改到目标比例（或按倍数整体/按图层缩放几何）。
+
+**⚠️ 铁律：缩放比例绝不能猜。** 图纸「与实际对应」的比例是测绘/设计约定，
+只有用户知道。动手前必须向用户确认两件事：
+1. 图纸**当前**对应实际的比例（如 1:20）；
+2. 要缩放**到**的比例（如 1:10），或者直接给倍数。
+
+用户没说清就停下来问，不要替用户假设——比例弄错会让后续所有量算全错。
+
+调用（二选一）：
+
+```
+# 方式 A：给两个比例（CAD「1:N」的分母 N）
+dxf_scale(path, from_scale=20, to_scale=10)     # 1:20 → 1:10，factor=20/10=2
+
+# 方式 B：直接给倍数
+dxf_scale(path, factor=2)
+```
+
+- `factor = from_scale / to_scale`。1:20→1:10 是放大（同一实际尺寸占更多
+  绘图单位，factor>1）；1:10→1:20 是缩小（factor<1）。
+- 两组都不给 / 只给一组 / factor 与 from+to 同给 / factor≤0 / factor=1，
+  工具都会报错并提示「先向用户确认比例」。
+- 可选 `layer`（只缩某层）、`scale_about=[x,y]`（缩放中心，默认原点）。
+
+缩放会自动等比更新：线段/多段线顶点、圆/弧/椭圆**半径**、TEXT/MTEXT **字高**、
+块引用 INSERT 的 xscale/yscale、SPLINE 控制点、POINT、DIMENSION **测量值**、
+HATCH 边界与图案 pattern_scale。块定义保持名义尺寸；标注文字/箭头尺寸来自
+dimstyle，不随缩放（要改请改 dimstyle）。落盘前自动备份，`dxf_restore` 可回滚。
+
+**缩放后量算**：`dxf_area` 的面积按 factor² 变化、长度/周长按 factor 变化。
+若缩放是为了让图纸回到 1:1（绘图单位=实际单位）再量算，量完记得按新比例折算。
+仅支持 DXF（DWG 需先转换）。
+
 ## 其他高频任务速查
 
 - **查实体**：`dxf_query`（types/layer/text_contains 过滤）→ handle + 完整几何摘要；任何删除/修改的前置步骤。
@@ -62,7 +98,8 @@ dxf_area(path, layer="墙体", snap_tol=10, close_gap="auto", max_regions=2000)
 - **中文文字**：先 `dxf_styles` 建中文样式（宋体/黑体等 TTF 预设），text/mtext 传 `style`；默认 Standard 挂 txt.shx 无中文字形，CAD 里必乱码。
 - **屋面**：`dxf_roof_solve`（同坡屋面交线）/ `dxf_roof_three_view`（三面投影纸面坐标，输出可直接喂 `dxf_draw`）。
 - **预览/交付**：`dxf_render` → PNG；`dxf_export_pdf` → 矢量 PDF；`dxf_convert_dwg` 转 DWG（推荐 r2000，r2004 回读不完整）；`dxf_open_in_autocad` 本机打开。
-- **回滚**：`dxf_delete`/`dxf_modify`/`dxf_layers` 落盘前自动滚动备份（5 槽），`dxf_restore(slot=1)` 回最近一次修改前。
+- **回滚**：`dxf_delete`/`dxf_modify`/`dxf_layers`/`dxf_scale` 落盘前自动滚动备份（5 槽），`dxf_restore(slot=1)` 回最近一次修改前。
+- **缩放**：`dxf_scale`（见上节「图纸缩放」——比例必须由用户告知，勿猜）。
 
 ## 已知陷阱
 
@@ -71,6 +108,7 @@ dxf_area(path, layer="墙体", snap_tol=10, close_gap="auto", max_regions=2000)
 - 面积单位 = 绘图单位²，工具不做单位换算，量级判断后自行折算。
 - 尺寸标注的预览渲染是 ezdxf 简化实现，与 AutoCAD 终显可能有差异（如 angular 可能显示补角），以 CAD 打开为准。
 - 修改类工具改的是实体属性；坐标/几何重画优先 `dxf_draw` 新实体 + `dxf_delete` 旧实体。
+- `dxf_scale` 方向易弄反：1:20→1:10 是**放大**（factor=from/to=20/10=2），1:10→1:20 是缩小；缩放后 `dxf_area` 面积按 factor² 变、长度按 factor 变。比例务必来自用户，别猜。
 
 ## 与 building-area-report 的分工
 

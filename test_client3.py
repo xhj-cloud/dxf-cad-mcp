@@ -412,6 +412,104 @@ def main():
     else:
         print("  跳过（实测 DWG 不在）")
 
+    # ---------- 9. dxf_scale 图纸缩放 ----------
+    print("\n[9] dxf_scale 图纸缩放")
+    pd_ = T / "scale_unit.dxf"
+    doc = ezdxf.new("R2010")
+    msp = doc.modelspace()
+    for a, b in [((0, 0), (10, 0)), ((10, 0), (10, 10)),
+                 ((10, 10), (0, 10)), ((0, 10), (0, 0))]:
+        msp.add_line(a, b)
+    msp.add_circle((5, 5), 2)                      # 圆面积 π·4 ≈ 12.566
+    msp.add_text("房间", dxfattribs={"insert": (5, 5), "height": 1.0})
+    ht = msp.add_hatch()
+    ht.paths.add_polyline_path([(0, 0), (10, 0), (10, 10)], is_closed=True)
+    ht.set_pattern_fill("ANSI31", scale=2.0)
+    doc.saveas(str(pd_))
+
+    # 9a. from_scale/to_scale：1:20 → 1:10 → factor=2，几何 ×2、面积 ×4
+    r = server.dxf_scale(path=str(pd_), from_scale=20, to_scale=10)
+    check("from/to 缩放成功", r["ok"] and r["factor"] == 2.0, str(r.get("factor")))
+    check("缩放实体计数", r["scaled_count"] == 7, str(r.get("scaled_count")))
+    doc2 = ezdxf.readfile(str(pd_))
+    msp2 = doc2.modelspace()
+    circ = [e for e in msp2 if e.dxftype() == "CIRCLE"][0]
+    check("圆半径 ×2", abs(circ.dxf.radius - 4.0) < 1e-6, str(circ.dxf.radius))
+    txt = [e for e in msp2 if e.dxftype() == "TEXT"][0]
+    check("文字高 ×2", abs(txt.dxf.height - 2.0) < 1e-6, str(txt.dxf.height))
+    hatch = [e for e in msp2 if e.dxftype() == "HATCH"][0]
+    check("HATCH 图案 scale ×2（非双重）",
+          abs(hatch.dxf.pattern_scale - 4.0) < 1e-6, str(hatch.dxf.pattern_scale))
+    # dxf_area 测量随缩放：圆面积 12.566 → 50.265（×4）
+    ra = server.dxf_area(path=str(pd_), with_texts=False)
+    ca = [reg for reg in ra["regions"] if reg["source"].startswith("circle")][0]
+    check("dxf_area 圆面积 ×factor²", abs(ca["area"] - 4 * math.pi * 4) < 0.01,
+          str(ca["area"]))
+
+    # 9b. factor 直接倍数（缩小 0.5）
+    pd2 = T / "scale_unit2.dxf"
+    doc.saveas(str(pd2))  # 内存 doc 仍是原始（pattern_scale=2、圆半径=2）
+    r2 = server.dxf_scale(path=str(pd2), factor=0.5)
+    check("factor 缩放成功", r2["ok"] and r2["factor"] == 0.5, str(r2.get("factor")))
+    doc3 = ezdxf.readfile(str(pd2))
+    circ3 = [e for e in doc3.modelspace() if e.dxftype() == "CIRCLE"][0]
+    check("圆半径 ×0.5", abs(circ3.dxf.radius - 1.0) < 1e-6, str(circ3.dxf.radius))
+
+    # 9c. 参数校验：缺参数 / 只给一个 / 两组都给 / factor=1 都报错
+    check("缺参数报错（须用户告知）",
+          not server.dxf_scale(path=str(pd2))["ok"])
+    check("只给 from_scale 报错",
+          not server.dxf_scale(path=str(pd2), from_scale=20)["ok"])
+    check("factor 与 from/to 同给报错",
+          not server.dxf_scale(path=str(pd2), factor=2, from_scale=20,
+                               to_scale=10)["ok"])
+    check("factor=1 报错（无变化）",
+          not server.dxf_scale(path=str(pd2), factor=1.0)["ok"])
+    check("负 factor 报错",
+          not server.dxf_scale(path=str(pd2), factor=-2)["ok"])
+
+    # 9d. layer 过滤：只缩指定图层
+    pd3 = T / "scale_layer.dxf"
+    docL = ezdxf.new("R2010")
+    mspL = docL.modelspace()
+    docL.layers.add("WALL"); docL.layers.add("FURN")
+    mspL.add_line((0, 0), (10, 0), dxfattribs={"layer": "WALL"})
+    mspL.add_line((0, 0), (0, 10), dxfattribs={"layer": "FURN"})
+    docL.saveas(str(pd3))
+    rL = server.dxf_scale(path=str(pd3), factor=2, layer="WALL")
+    check("layer 过滤缩放成功", rL["ok"] and rL["scaled_count"] == 1,
+          str(rL.get("scaled_count")))
+    docL2 = ezdxf.readfile(str(pd3))
+    wall_e = [e for e in docL2.modelspace() if e.dxf.layer == "WALL"][0]
+    furn_e = [e for e in docL2.modelspace() if e.dxf.layer == "FURN"][0]
+    check("WALL 层 ×2、FURN 层不变",
+          abs(wall_e.dxf.end[0] - 20) < 1e-6 and abs(furn_e.dxf.end[1] - 10) < 1e-6,
+          f"wall_end={wall_e.dxf.end[0]} furn_end={furn_e.dxf.end[1]}")
+    check("layer 无实体报错",
+          not server.dxf_scale(path=str(pd3), factor=2, layer="不存在")["ok"])
+
+    # 9e. scale_about 缩放中心
+    pd4 = T / "scale_about.dxf"
+    docA = ezdxf.new("R2010")
+    docA.modelspace().add_line((0, 0), (10, 0))
+    docA.saveas(str(pd4))
+    rA = server.dxf_scale(path=str(pd4), factor=2, scale_about=[10, 0])
+    docA2 = ezdxf.readfile(str(pd4))
+    lnA = [e for e in docA2.modelspace()][0]
+    # 绕 (10,0) 缩放 ×2：(0,0) → (10-20, 0)=(-10,0)；(10,0) 不动
+    check("scale_about 中心缩放",
+          abs(lnA.dxf.start[0] - (-10)) < 1e-6 and abs(lnA.dxf.end[0] - 10) < 1e-6,
+          f"start={lnA.dxf.start} end={lnA.dxf.end}")
+
+    # 9f. 备份可回滚
+    check("缩放后生成 .bak1", (T / "scale_unit.dxf.bak1").exists())
+    rr = server.dxf_restore(path=str(pd_), slot=1)
+    check("dxf_restore 回滚", rr["ok"])
+    docR = ezdxf.readfile(str(pd_))
+    circR = [e for e in docR.modelspace() if e.dxftype() == "CIRCLE"][0]
+    check("回滚后圆半径恢复 2", abs(circR.dxf.radius - 2.0) < 1e-6,
+          str(circR.dxf.radius))
+
     print(f"\n{'=' * 40}\n通过 {PASS} / 失败 {FAIL}")
     return 1 if FAIL else 0
 

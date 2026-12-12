@@ -1217,6 +1217,116 @@ def dxf_restore(path: str, slot: int = 1) -> dict:
         return _err(f"{type(e).__name__}: {e}")
 
 
+@mcp.tool()
+def dxf_scale(
+    path: str,
+    factor: float | None = None,
+    from_scale: float | None = None,
+    to_scale: float | None = None,
+    layer: str | None = None,
+    scale_about: list[float] | None = None,
+) -> dict:
+    """【改】按用户告知的比例缩放整图（或指定图层）几何——DXF。
+
+    ⚠️ 缩放参数必须由用户告知，不要自行假设/猜测：
+      传 `factor`（直接倍数，>0），**或** 传 `from_scale` + `to_scale`
+      （CAD 比例「1:N」里的分母 N），二者只给一组：
+          factor = from_scale / to_scale
+      例：图纸当前对应实际 1:20，要缩放到对应实际 1:10
+          → from_scale=20, to_scale=10 → factor=2（图形放大 2 倍）。
+      两组都不给会报错，提示先向用户确认缩放比例。
+
+    缩放语义（1:N = 1 个绘图单位代表 N 个实际单位）：
+      - 1:20 → 1:10：同一实际尺寸占更多绘图单位，图形放大（factor>1）。
+      - 1:10 → 1:20：图形缩小（factor<1）。
+
+    缩放范围与选项：
+      - 默认缩放整个模型空间；给 `layer` 只缩放该图层实体。
+      - `scale_about`：缩放中心 [x,y]，默认 [0,0]。
+      - 所有几何随缩放矩阵等比放大：线段/多段线顶点、圆/弧/椭圆半径、
+        文字与 MTEXT 字高、块引用 INSERT 的 xscale/yscale、SPLINE 控制点、
+        POINT、DIMENSION 测量值都会自动更新；HATCH 边界与图案 pattern_scale
+        也随 transform 等比缩放（图案相对外观保持不变）。
+      - 块定义本身保持名义尺寸（块引用经 xscale 缩放内容，无需额外处理）。
+      - 标注文字/箭头尺寸来自标注样式（dimstyle），不随本工具缩放，
+        如需调整请改 dimstyle。
+
+    修改前自动滚动备份（dxf_restore 可回滚）。仅支持 DXF（DWG 请先转换）。
+    缩放后 dxf_area 量出的面积按 factor² 变化、长度/周长按 factor 变化。
+    """
+    try:
+        # ── 参数解析：factor 或 from_scale/to_scale 二选一，且必须由用户给出 ──
+        if factor is not None and (from_scale is not None or to_scale is not None):
+            return _err("factor 与 from_scale/to_scale 只能给一组，请确认用户要的比例")
+        if (from_scale is None) != (to_scale is None):
+            return _err("from_scale 和 to_scale 需同时给出（CAD 比例 1:N 的 N）")
+        if factor is None:
+            if from_scale is None or to_scale is None:
+                return _err(
+                    "缩放参数必须由用户告知：传 factor（倍数）或 "
+                    "from_scale/to_scale（1:N 的 N，factor=from/to）。"
+                    "请先向用户确认图纸当前比例与目标比例，不要自行假设。")
+            if float(from_scale) <= 0 or float(to_scale) <= 0:
+                return _err("from_scale/to_scale 需为正数")
+            factor = float(from_scale) / float(to_scale)
+        factor = float(factor)
+        if not math.isfinite(factor) or factor <= 0:
+            return _err(f"缩放系数需为 >0 的有限数，收到 {factor}")
+        if abs(factor - 1.0) < 1e-12:
+            return _err("缩放系数为 1（图形不变），无需缩放")
+
+        p = _resolve(path)
+        if not p.exists():
+            return _err(f"文件不存在: {p}")
+        if p.suffix.lower() == ".dwg":
+            return _err("dxf_scale 仅支持 DXF（需写回）；DWG 请先转成 DXF")
+        doc = ezdxf.readfile(str(p))
+        msp = doc.modelspace()
+
+        cx = float(scale_about[0]) if scale_about else 0.0
+        cy = float(scale_about[1]) if scale_about else 0.0
+        mat = (Matrix44.translate(-cx, -cy, 0)
+               * Matrix44.scale(factor, factor, 1)
+               * Matrix44.translate(cx, cy, 0))
+
+        scaled = 0
+        skipped = 0
+        by_type: dict = {}
+        for e in list(msp):
+            if layer is not None and e.dxf.layer != str(layer):
+                continue
+            try:
+                e.transform(mat)
+                scaled += 1
+                t = e.dxftype()
+                by_type[t] = by_type.get(t, 0) + 1
+            except Exception:  # noqa: BLE001
+                skipped += 1
+
+        if scaled == 0:
+            return _err(f"没有可缩放的实体"
+                        f"（layer={layer!r} 过滤后为空，或文件无模型空间实体）")
+
+        _backup_file(p)
+        doc.saveas(str(p))
+        return _ok(
+            path=str(p),
+            factor=round(factor, 6),
+            from_scale=from_scale,
+            to_scale=to_scale,
+            scale_about=[cx, cy],
+            layer=layer,
+            scaled_count=scaled,
+            by_type=by_type,
+            skipped_count=skipped,
+            backup=".bak1（dxf_restore 可回滚）",
+            note=(f"几何已 ×{factor:g}；dxf_area 面积将按 ×{factor*factor:g}、"
+                  f"长度/周长按 ×{factor:g} 变化"),
+        )
+    except Exception as e:  # noqa: BLE001
+        return _err(f"{type(e).__name__}: {e}")
+
+
 _DWG_MAGIC_VERSIONS = {
     "AC1006": "R12",
     "AC1009": "R13",
