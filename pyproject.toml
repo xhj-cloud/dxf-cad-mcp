@@ -8,13 +8,13 @@ version = "0.6.0"
 description = "DXF CAD MCP server — let AI agents draw 2D engineering drawings via the MCP protocol (cross-platform, AutoCAD-friendly on macOS)"
 readme = "README.md"
 requires-python = ">=3.10"
-license = { text = "MIT" }
+license = { text = "AGPL-3.0-only" }
 authors = [{ name = "xhj-cloud" }]
 keywords = ["dxf", "cad", "mcp", "ezdxf", "autocad", "ai-agent"]
 classifiers = [
     "Development Status :: 4 - Beta",
     "Intended Audience :: Developers",
-    "License :: OSI Approved :: MIT License",
+    "License :: OSI Approved :: GNU Affero General Public License v3",
     "Programming Language :: Python :: 3",
     "Programming Language :: Python :: 3.10",
     "Programming Language :: Python :: 3.11",

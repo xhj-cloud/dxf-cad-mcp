@@ -215,7 +215,7 @@ dxf-cad-mcp/
 ├── 修复记录/            # 每次修复/更改的带日期 md 记录（README.md 为索引）
 ├── requirements.txt
 ├── pyproject.toml
-├── LICENSE              # MIT
+├── LICENSE              # AGPL-3.0
 └── README.md
 ```
 
@@ -225,4 +225,4 @@ dxf-cad-mcp/
 
 ## License
 
-[MIT](./LICENSE)
+[AGPL-3.0](./LICENSE)
